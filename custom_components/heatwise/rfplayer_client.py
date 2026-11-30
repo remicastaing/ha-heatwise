@@ -41,6 +41,7 @@ class RFPlayerClient:
         self._port = port
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
+        self._reader_task: asyncio.Task | None = None
 
     async def async_connect(self) -> None:
         """Tente d'ouvrir la connexion. Échec journalisé, jamais levé :
@@ -53,6 +54,13 @@ class RFPlayerClient:
     async def async_close(self) -> None:
         writer, self._writer = self._writer, None
         self._reader = None
+        task, self._reader_task = self._reader_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         if writer is not None:
             writer.close()
             try:
@@ -71,7 +79,35 @@ class RFPlayerClient:
                 self._reader = None
                 self._writer = None
                 raise RFPlayerUnreachable(str(err)) from err
+            if self._reader is not None:
+                self._reader_task = asyncio.get_running_loop().create_task(
+                    self._async_read_replies(self._reader)
+                )
         return self._writer
+
+    async def _async_read_replies(self, reader: asyncio.StreamReader) -> None:
+        """Lit en continu ce que renvoie le dongle : sans lecture, ses
+        réponses et les trames qu'il capte s'accumulent dans les tampons.
+        Journalisé pour le diagnostic ; une erreur du dongle (`ERROR`)
+        est un avertissement."""
+        buffer = b""
+        try:
+            while True:
+                chunk = await reader.read(1024)
+                if not chunk:
+                    return
+                buffer += chunk.replace(b"\n", b"\r")
+                *lines, buffer = buffer.split(b"\r")
+                for line in lines:
+                    text = line.decode(errors="replace").strip()
+                    if not text:
+                        continue
+                    if "ERROR" in text.upper():
+                        _LOGGER.warning("Réponse du dongle RFPlayer : %s", text)
+                    else:
+                        _LOGGER.debug("Réponse du dongle RFPlayer : %s", text)
+        except (OSError, serialx.SerialException) as err:
+            _LOGGER.debug("Lecture du dongle RFPlayer interrompue : %s", err)
 
     async def async_send(self, command: str) -> None:
         """Envoie une commande brute (déjà préfixée `ZIA++`, cf.
@@ -81,6 +117,7 @@ class RFPlayerClient:
         (ré)ouverte ou si l'écriture échoue.
         """
         writer = await self._async_ensure_open()
+        _LOGGER.debug("Commande envoyée au dongle RFPlayer : %s", command)
         try:
             async with asyncio.timeout(IO_TIMEOUT):
                 writer.write(f"{command}\r".encode())
