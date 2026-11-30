@@ -27,8 +27,9 @@ from . import rooms as rooms_module
 from . import schedule as schedule_module
 from . import schedules_store
 from . import sensors as sensors_module
-from .const import DOMAIN, HISTORY_PERIODS
+from .const import DOMAIN, HISTORY_PERIODS, QUOTA_CAPACITY_MS
 from .history_recorder import HistoryUnavailableError, get_history_recorder
+from .radio_quota import QUOTA_PERIODS, get_quota_monitor
 from .regulation import SensorHealth
 from .regulator import (
     TEMPORARY_TARGET_ERRORS,
@@ -37,7 +38,12 @@ from .regulator import (
     parse_temporary_end,
     temporary_target_error,
 )
-from .rfplayer_client import RFPlayerClient, RFPlayerQuotaExceeded, RFPlayerUnreachable
+from .rfplayer_client import (
+    ORDER_COST_MS,
+    RFPlayerClient,
+    RFPlayerQuotaExceeded,
+    RFPlayerUnreachable,
+)
 from .rooms import InvalidRoomNameError
 
 
@@ -1019,6 +1025,49 @@ async def handle_pair_sensor(hass, connection, msg):
     session.emit_waiting()
 
 
+
+# --- Spec 015 : quota d'émission radio du dongle (contracts/websocket-api.md) ---
+
+_NO_QUOTA = {
+    "available": False,
+    "read_at": None,
+    "remaining_ms": None,
+    "capacity_ms": QUOTA_CAPACITY_MS,
+    "order_cost_ms": round(ORDER_COST_MS),
+    "pending_orders": 0,
+    "wait_seconds": None,
+}
+
+
+@websocket_api.websocket_command({"type": "heatwise/get_radio_quota"})
+@websocket_api.require_admin
+@callback
+def handle_get_radio_quota(hass, connection, msg):
+    monitor = get_quota_monitor(hass)
+    connection.send_result(msg["id"], _NO_QUOTA if monitor is None else monitor.state())
+
+
+@websocket_api.websocket_command(
+    {
+        "type": "heatwise/get_radio_quota_history",
+        "period": vol.In(list(QUOTA_PERIODS)),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def handle_get_radio_quota_history(hass, connection, msg):
+    monitor = get_quota_monitor(hass)
+    try:
+        if monitor is None:
+            raise HistoryUnavailableError
+        history = await monitor.async_get_history(msg["period"])
+    except HistoryUnavailableError:
+        connection.send_error(
+            msg["id"], "history_unavailable", "Historique indisponible."
+        )
+        return
+    connection.send_result(msg["id"], history)
+
 # Diagnostic (2026-11-30) : envoie une commande brute au dongle, pour essayer
 # d'autres trames que celles de Heatwise (mode d'un arrêt, BURST…). Réservé
 # aux administrateurs ; une seule ligne `ZIA++…`, passée par la même file
@@ -1066,6 +1115,8 @@ def async_register_commands(hass: HomeAssistant) -> None:
     """Enregistre les commandes websocket du panneau Heatwise."""
     websocket_api.async_register_command(hass, handle_list_rooms)
     websocket_api.async_register_command(hass, handle_send_rfplayer_command)
+    websocket_api.async_register_command(hass, handle_get_radio_quota)
+    websocket_api.async_register_command(hass, handle_get_radio_quota_history)
     websocket_api.async_register_command(hass, handle_rename_room)
     websocket_api.async_register_command(hass, handle_delete_room)
     websocket_api.async_register_command(hass, handle_create_room)

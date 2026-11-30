@@ -40,6 +40,10 @@ PAIRING_RELOAD_ENTITIES_TIMEOUT = timedelta(seconds=30)
 # Événement émis quand l'état de régulation d'une ou plusieurs pièces
 # change, avec `{"room_ids": [...]}` (research R8).
 EVENT_REGULATION_UPDATED = "heatwise_regulation_updated"
+# Spec 015 : état du quota d'émission radio du dongle, après chaque relevé.
+EVENT_RADIO_QUOTA_UPDATED = "heatwise_radio_quota_updated"
+# Capacité du quota d'émission sur 868,35 MHz : 1 % de l'heure (36 s).
+QUOTA_CAPACITY_MS = 36000
 # Signal dispatcher interne émis après ajout ou suppression d'un
 # radiateur : la régulation réévalue toutes les pièces (research R4).
 SIGNAL_RADIATORS_CHANGED = "heatwise_radiators_changed"

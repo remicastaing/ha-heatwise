@@ -97,6 +97,12 @@ class HistoryRecorder:
         self._unsubs: list[Any] = []
         self._stopped = False
 
+    @property
+    def store(self) -> HistoryStore | None:
+        """Base d'historique ouverte, `None` si inutilisable ou arrêtée
+        (partagée avec le relevé du quota radio, spec 015)."""
+        return self._store
+
     async def async_export(self, dest: str) -> None:
         """Écrit une copie de la base dans `dest` (spec 013, téléchargement)."""
         store = self._store

@@ -16,7 +16,7 @@ import threading
 
 from .history import MeasurementPoint, RegulationState
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS series (
@@ -49,6 +49,12 @@ CREATE TABLE IF NOT EXISTS outdoor (
     start INTEGER PRIMARY KEY,
     duration INTEGER NOT NULL,
     temperature INTEGER
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS radio_quota (
+    at INTEGER PRIMARY KEY,
+    remaining_ms INTEGER NOT NULL,
+    sent_frames INTEGER NOT NULL,
+    discarded_frames INTEGER NOT NULL
 ) WITHOUT ROWID;
 """
 
@@ -246,6 +252,28 @@ class HistoryStore:
                 {"bucket": bucket, "start": start, "end": end},
             ).fetchall()
         return {case_start: _to_float(temperature, 100) for case_start, temperature in rows}
+
+    # --- Quota d'émission radio du dongle (spec 015, research R3) ---
+
+    def write_radio_quota(
+        self, at: int, remaining_ms: int, sent_frames: int, discarded_frames: int
+    ) -> None:
+        """Relevé d'une minute : compteurs bruts du dongle (les trames par
+        minute sont calculées à la lecture)."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO radio_quota VALUES (?, ?, ?, ?)",
+                (at, remaining_ms, sent_frames, discarded_frames),
+            )
+
+    def read_radio_quota(self, start: int, end: int) -> list[tuple[int, int, int, int]]:
+        """Relevés de `[start, end)`, par minute croissante."""
+        with self._lock:
+            return self._conn.execute(
+                "SELECT at, remaining_ms, sent_frames, discarded_frames"
+                " FROM radio_quota WHERE at >= ? AND at < ? ORDER BY at",
+                (start, end),
+            ).fetchall()
 
     def read_regulation(
         self, series_id: int, start: int, end: int

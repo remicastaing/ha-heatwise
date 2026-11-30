@@ -25,6 +25,7 @@ from homeassistant.loader import async_get_integration
 from . import history_download, llm_api, radiators, websocket_api
 from .const import DOMAIN
 from .history_recorder import HistoryRecorder
+from .radio_quota import QuotaMonitor
 from .regulator import Regulator
 from .rfplayer_client import RFPlayerClient
 
@@ -78,6 +79,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await history.async_start()
     history_download.async_register(hass)
 
+    # Spec 015 : relevé du quota d'émission radio du dongle chaque minute,
+    # écrit dans la base d'historique (démarré après elle).
+    quota_monitor = QuotaMonitor(hass, client)
+    hass.data[DOMAIN]["radio_quota"] = quota_monitor
+    await quota_monitor.async_start()
+
     # Spec 012 : outils pour assistants IA, publiés par le serveur MCP de
     # Home Assistant et sélectionnables par Assist ; retirés au
     # déchargement de l'entrée (research R1).
@@ -93,6 +100,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         pass
 
     domain_data = hass.data.get(DOMAIN)
+    quota_monitor = domain_data.pop("radio_quota", None) if domain_data else None
+    if quota_monitor is not None:
+        await quota_monitor.async_stop()
+
     history = domain_data.pop("history", None) if domain_data else None
     if history is not None:
         await history.async_stop()

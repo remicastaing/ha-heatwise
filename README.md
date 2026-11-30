@@ -325,6 +325,13 @@ une itération future a besoin d'automatisations ou de cartes Lovelace).
   le dernier ordre d'un radiateur remplaçant celui en attente). Une
   association refusée faute de quota affiche le temps à attendre. Le
   répéteur du dongle est coupé à chaque connexion.
+- Suivi du quota radio (spec 015) : la pastille « Radio » de l'en-tête du
+  panneau affiche le quota restant (sur 36 s), en orange quand des ordres
+  attendent, « indisponible » si le dongle ne répond plus. Un clic ouvre
+  l'historique : relevé chaque minute du quota restant et des trames
+  émises et jetées (en rouge), sur 24 h ou 7 jours. Les relevés sont
+  conservés sans limite dans la base d'historique téléchargeable (table
+  `radio_quota`) ; la lecture n'émet rien.
 - Si le dongle RFPlayer est injoignable, aucun radiateur n'est ajouté et
   aucun ordre de chauffe/arrêt n'est considéré comme appliqué : un
   message d'erreur clair est affiché dans le panneau.

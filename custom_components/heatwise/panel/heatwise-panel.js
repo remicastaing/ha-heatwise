@@ -2,6 +2,7 @@ import { LitElement, html, css } from "./vendor/lit-core.min.js";
 import "./heatwise-schedule.js";
 import "./heatwise-history.js";
 import "./heatwise-house-history.js";
+import "./heatwise-radio-quota.js";
 import { formatMoment, regulationLabel, temporaryTargetLabel } from "./heatwise-labels.js";
 
 // Spec 012 : durées proposées pour une consigne temporaire (minutes).
@@ -125,6 +126,15 @@ function storeViewMode(mode) {
   }
 }
 
+// Spec 015 : quota en secondes avec une décimale (virgule française).
+function formatQuotaSeconds(ms) {
+  return (ms / 1000).toFixed(1).replace(".", ",");
+}
+
+function formatQuotaTime(iso) {
+  return new Date(iso).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+}
+
 class HeatwisePanel extends LitElement {
   static properties = {
     hass: { attribute: false },
@@ -150,6 +160,8 @@ class HeatwisePanel extends LitElement {
     _historyRoom: { state: true },
     _houseHistory: { state: true },
     _outdoor: { state: true },
+    _radioQuota: { state: true },
+    _radioQuotaView: { state: true },
     _generalSettingsDialog: { state: true },
     _generalSettings: { state: true },
     // Spec 011 : version et mises à jour (US3), chauffe 1 h (US2).
@@ -1065,6 +1077,49 @@ class HeatwisePanel extends LitElement {
       font-weight: 500;
     }
 
+    .radio-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 8px;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--hw-text);
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      cursor: pointer;
+      --mdc-icon-size: 16px;
+    }
+
+    .radio-chip:hover {
+      background: var(--hw-border);
+    }
+
+    .radio-chip ha-icon,
+    .radio-chip .label {
+      color: var(--hw-text-secondary);
+      font-weight: 500;
+    }
+
+    .radio-chip.low {
+      background: rgba(249, 115, 22, 0.12);
+      border-color: rgba(249, 115, 22, 0.4);
+      color: #9a4b0a;
+    }
+
+    .radio-chip.unavailable {
+      color: var(--hw-text-secondary);
+      font-weight: 500;
+    }
+
+    .radio-pending {
+      font-weight: 500;
+    }
+
     .toolbar-button.active {
       background: rgba(249, 115, 22, 0.12);
       border-color: rgba(249, 115, 22, 0.4);
@@ -1167,6 +1222,7 @@ class HeatwisePanel extends LitElement {
     this._readyConnection = null;
     this._onConnectionReady = () => {
       this._loadInfo();
+      this._loadRadioQuota();
     };
     this._onKeyDown = (event) => {
       if (event.key === "Escape" && this._sensorDialog) {
@@ -1184,6 +1240,9 @@ class HeatwisePanel extends LitElement {
     // Spec 013 (US4) : historique de toute la maison, température extérieure.
     this._houseHistory = false;
     this._outdoor = null;
+    // Spec 015 : quota d'émission radio du dongle.
+    this._radioQuota = null;
+    this._radioQuotaView = false;
     this._generalSettingsDialog = null;
     this._generalSettings = {
       default_temperature: 16,
@@ -1272,6 +1331,47 @@ class HeatwisePanel extends LitElement {
 
   _closeHouseHistory() {
     this._houseHistory = false;
+  }
+
+  // Spec 015 : vue du quota d'émission radio et de son historique.
+  _openRadioQuotaView() {
+    this._radioQuotaView = true;
+  }
+
+  _closeRadioQuotaView() {
+    this._radioQuotaView = false;
+  }
+
+  _renderRadioQuotaChip() {
+    const quota = this._radioQuota;
+    if (!quota) return "";
+    let text;
+    let level;
+    let title;
+    if (!quota.available) {
+      text = "indisponible";
+      level = "unavailable";
+      title = quota.read_at
+        ? `Quota d'émission radio indisponible — dernière lecture ${formatQuotaTime(quota.read_at)}`
+        : "Quota d'émission radio indisponible";
+    } else {
+      text = `${formatQuotaSeconds(quota.remaining_ms)} s`;
+      level = quota.wait_seconds > 0 || quota.pending_orders > 0 ? "low" : "ok";
+      title = `Quota d'émission radio : ${formatQuotaSeconds(quota.remaining_ms)} s sur ${formatQuotaSeconds(quota.capacity_ms)} s — lu à ${formatQuotaTime(quota.read_at)}`;
+      if (quota.pending_orders > 0) title += ` — ${quota.pending_orders} ordre(s) en attente`;
+    }
+    return html`<button
+      class="radio-chip ${level}"
+      title=${title}
+      aria-label=${title}
+      @click=${this._openRadioQuotaView}
+    >
+      <ha-icon icon="mdi:radio-tower"></ha-icon>
+      <span class="label">Radio</span>
+      ${text}${quota.available && quota.pending_orders > 0
+        ? html`<span class="radio-pending">· ${quota.pending_orders} en attente</span>`
+        : ""}
+    </button>`;
   }
 
   // --- Paramètres généraux et mode vacances (US4, US7) ---
@@ -1414,6 +1514,7 @@ class HeatwisePanel extends LitElement {
       this._loadRooms();
       this._loadGeneralSettings();
       this._loadInfo();
+      this._loadRadioQuota();
       this._readyConnection = this.hass.connection;
       this._readyConnection.addEventListener("ready", this._onConnectionReady);
       // `area_registry_updated` : association de sonde faite depuis
@@ -1431,6 +1532,24 @@ class HeatwisePanel extends LitElement {
             this._unsubEvents.push(unsub);
           });
       }
+      // Spec 015 : état du quota radio, poussé après chaque relevé (minute).
+      this.hass.connection
+        .subscribeEvents((event) => {
+          this._radioQuota = event.data;
+        }, "heatwise_radio_quota_updated")
+        .then((unsub) => {
+          this._unsubEvents.push(unsub);
+        });
+    }
+  }
+
+  async _loadRadioQuota() {
+    try {
+      this._radioQuota = await this.hass.connection.sendMessagePromise({
+        type: "heatwise/get_radio_quota",
+      });
+    } catch (err) {
+      this._radioQuota = null;
     }
   }
 
@@ -2502,6 +2621,15 @@ class HeatwisePanel extends LitElement {
   }
 
   render() {
+    if (this._radioQuotaView) {
+      return html`
+        <heatwise-radio-quota
+          .hass=${this.hass}
+          .quota=${this._radioQuota}
+          @close=${this._closeRadioQuotaView}
+        ></heatwise-radio-quota>
+      `;
+    }
     if (this._houseHistory) {
       return html`
         <heatwise-house-history
@@ -2579,6 +2707,7 @@ class HeatwisePanel extends LitElement {
                     : `${formatMeasuredTemperature(this._outdoor.temperature)} °C`}
                 </span>`
               : ""}
+            ${this._renderRadioQuotaChip()}
             <button
               class="toolbar-button"
               aria-label="Historique de toutes les pièces"

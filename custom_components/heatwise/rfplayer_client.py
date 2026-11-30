@@ -11,6 +11,7 @@ visuelle (voyants du récepteur), cf. `research.md` de la spec 003
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import logging
 
 import serialx
@@ -41,6 +42,16 @@ STATUS_TIMEOUT = 3.0
 STATUS_FREQUENCY = "868350Khz"
 # Marge ajoutée à l'attente de recharge avant de relire le quota.
 QUOTA_RETRY_MARGIN = 1.0
+
+
+@dataclass(frozen=True)
+class QuotaStatus:
+    """Réponse à `STATUS` pour la fréquence des radiateurs (868,35 MHz) :
+    quota d'émission restant et compteurs cumulés du dongle (spec 015)."""
+
+    remaining_ms: float
+    sent_frames: int
+    discarded_frames: int
 
 
 class RFPlayerUnreachable(Exception):
@@ -76,7 +87,9 @@ class RFPlayerClient:
         self._reader_task: asyncio.Task | None = None
         self._send_lock = asyncio.Lock()
         self._next_send_at = 0.0
-        self._status_waiter: asyncio.Future[float] | None = None
+        self._status_waiter: asyncio.Future[QuotaStatus] | None = None
+        # Lecture `STATUS` en cours, partagée (single-flight, spec 015 R1).
+        self._status_read: asyncio.Task[QuotaStatus | None] | None = None
         # File unique : clé (identité, "heat" | "dissoc") -> (commande,
         # prioritaire). L'ordre d'insertion est l'ordre d'arrivée.
         self._queue: dict[tuple[int, str], tuple[str, bool]] = {}
@@ -180,8 +193,13 @@ class RFPlayerClient:
         if waiter is None or waiter.done():
             return
         try:
-            value = text.split("remainDC:", 1)[1].strip().split("ms", 1)[0]
-            waiter.set_result(float(value))
+            waiter.set_result(
+                QuotaStatus(
+                    remaining_ms=float(_field(text, "remainDC").removesuffix("ms")),
+                    sent_frames=int(_field(text, "sentFrames")),
+                    discarded_frames=int(_field(text, "discFrames")),
+                )
+            )
         except (IndexError, ValueError):
             _LOGGER.debug("Quota du dongle illisible : %s", text)
 
@@ -216,12 +234,25 @@ class RFPlayerClient:
         """
         await self._async_write(command, radio=True)
 
-    async def async_remaining_quota_ms(self) -> float | None:
-        """Quota d'émission restant sur 868,35 MHz (ms), lu dans la réponse
-        à `STATUS` (sans émission radio). `None` si le dongle ne répond pas
-        à temps : l'appelant envoie alors sans vérifier."""
+    @property
+    def pending_orders(self) -> int:
+        """Nombre d'ordres en attente de quota dans la file d'envoi."""
+        return len(self._queue)
+
+    async def async_read_quota(self) -> QuotaStatus | None:
+        """Quota restant et compteurs de trames sur 868,35 MHz, lus dans la
+        réponse à `STATUS` (sans émission radio). `None` si le dongle ne
+        répond pas à temps. Une lecture déjà en cours est partagée au lieu
+        d'en lancer une seconde (spec 015, research R1)."""
+        read = self._status_read
+        if read is None or read.done():
+            read = asyncio.get_running_loop().create_task(self._async_status())
+            self._status_read = read
+        return await asyncio.shield(read)
+
+    async def _async_status(self) -> QuotaStatus | None:
         loop = asyncio.get_running_loop()
-        waiter: asyncio.Future[float] = loop.create_future()
+        waiter: asyncio.Future[QuotaStatus] = loop.create_future()
         self._status_waiter = waiter
         try:
             await self._async_write("ZIA++STATUS", radio=False)
@@ -234,6 +265,13 @@ class RFPlayerClient:
         finally:
             if self._status_waiter is waiter:
                 self._status_waiter = None
+
+    async def async_remaining_quota_ms(self) -> float | None:
+        """Quota d'émission restant sur 868,35 MHz (ms) ; `None` si le
+        dongle ne répond pas à temps : l'appelant envoie alors sans
+        vérifier."""
+        status = await self.async_read_quota()
+        return None if status is None else status.remaining_ms
 
     async def async_send_to(
         self, transmitter_id: int, command: str, *, kind: str = "heat"
@@ -347,6 +385,11 @@ class RFPlayerClient:
         return await self.async_send_to(
             transmitter_id, x2d_protocol.encode_heat_order(transmitter_id, heating=heating)
         )
+
+
+def _field(text: str, name: str) -> str:
+    """Valeur de `name: valeur,` dans une ligne de `STATUS`."""
+    return text.split(f"{name}:", 1)[1].split(",", 1)[0].strip()
 
 
 def _refill_seconds(missing_ms: float) -> float:
