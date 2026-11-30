@@ -5,6 +5,7 @@ contracts/websocket-api.md, specs 002 à 006).
 """
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import voluptuous as vol
@@ -37,6 +38,9 @@ from .regulator import (
 )
 from .rfplayer_client import RFPlayerClient, RFPlayerUnreachable
 from .rooms import InvalidRoomNameError
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _client(hass: HomeAssistant) -> RFPlayerClient | None:
@@ -998,9 +1002,53 @@ async def handle_pair_sensor(hass, connection, msg):
     session.emit_waiting()
 
 
+# Diagnostic (2026-11-30) : envoie une commande brute au dongle, pour essayer
+# d'autres trames que celles de Heatwise (mode d'un arrêt, BURST…). Réservé
+# aux administrateurs ; une seule ligne `ZIA++…`, passée par la même file
+# d'envoi espacée que les autres commandes.
+RAW_COMMAND_MAX_LENGTH = 120
+
+
+@websocket_api.websocket_command(
+    {"type": "heatwise/send_rfplayer_command", "command": str}
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def handle_send_rfplayer_command(hass, connection, msg):
+    command = msg["command"].strip()
+    if (
+        not command.startswith("ZIA++")
+        or len(command) > RAW_COMMAND_MAX_LENGTH
+        or any(c in command for c in "\r\n")
+    ):
+        connection.send_error(
+            msg["id"],
+            "invalid_command",
+            "Une seule commande `ZIA++…` de 120 caractères au plus.",
+        )
+        return
+
+    client = _client(hass)
+    if client is None:
+        connection.send_error(
+            msg["id"], "rfplayer_not_configured", "Aucun port RFPlayer configuré."
+        )
+        return
+    try:
+        await client.async_send(command)
+    except RFPlayerUnreachable:
+        connection.send_error(
+            msg["id"], "rfplayer_unreachable", "Le dongle RFPlayer est injoignable."
+        )
+        return
+    _LOGGER.info("Commande de diagnostic envoyée au dongle RFPlayer : %s", command)
+    connection.send_result(msg["id"], {"sent": command})
+
+
 def async_register_commands(hass: HomeAssistant) -> None:
     """Enregistre les commandes websocket du panneau Heatwise."""
     websocket_api.async_register_command(hass, handle_list_rooms)
+    websocket_api.async_register_command(hass, handle_send_rfplayer_command)
     websocket_api.async_register_command(hass, handle_rename_room)
     websocket_api.async_register_command(hass, handle_delete_room)
     websocket_api.async_register_command(hass, handle_create_room)
