@@ -21,6 +21,11 @@ _LOGGER = logging.getLogger(__name__)
 
 BAUDRATE = 115200
 IO_TIMEOUT = 5  # secondes
+# Une commande reçue pendant une émission la coupe (constaté le 2026-11-30 :
+# éclair rouge court, radiateur sans réaction). Les commandes passent donc
+# par une file (verrou FIFO de `async_send`) et sont espacées d'au moins
+# ce délai, qui couvre l'émission d'un ordre en BURST 3 avec de la marge.
+TRANSMIT_SECONDS = 3.0
 
 
 class RFPlayerUnreachable(Exception):
@@ -42,6 +47,8 @@ class RFPlayerClient:
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._reader_task: asyncio.Task | None = None
+        self._send_lock = asyncio.Lock()
+        self._next_send_at = 0.0
 
     async def async_connect(self) -> None:
         """Tente d'ouvrir la connexion. Échec journalisé, jamais levé :
@@ -116,15 +123,26 @@ class RFPlayerClient:
         Lève `RFPlayerUnreachable` si la connexion ne peut pas être
         (ré)ouverte ou si l'écriture échoue.
         """
-        writer = await self._async_ensure_open()
-        _LOGGER.debug("Commande envoyée au dongle RFPlayer : %s", command)
-        try:
-            async with asyncio.timeout(IO_TIMEOUT):
-                writer.write(f"{command}\r".encode())
-                await writer.drain()
-        except (OSError, serialx.SerialException, asyncio.TimeoutError) as err:
-            await self.async_close()
-            raise RFPlayerUnreachable(str(err)) from err
+        # File d'attente : chaque appelant attend son tour (asyncio.Lock
+        # sert dans l'ordre d'arrivée) puis la fin de l'émission précédente.
+        # L'appelant reste bloqué jusqu'à l'écriture de sa commande, pour
+        # recevoir `RFPlayerUnreachable` si elle n'a pas pu partir.
+        async with self._send_lock:
+            loop = asyncio.get_running_loop()
+            delay = self._next_send_at - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            writer = await self._async_ensure_open()
+            _LOGGER.debug("Commande envoyée au dongle RFPlayer : %s", command)
+            try:
+                async with asyncio.timeout(IO_TIMEOUT):
+                    writer.write(f"{command}\r".encode())
+                    await writer.drain()
+            except (OSError, serialx.SerialException, asyncio.TimeoutError) as err:
+                await self.async_close()
+                raise RFPlayerUnreachable(str(err)) from err
+            # La commande suivante attendra la fin de cette émission.
+            self._next_send_at = loop.time() + TRANSMIT_SECONDS
 
     async def async_pair(self, transmitter_id: int) -> None:
         """Associe le dongle (voie TH) au radiateur portant cette identité
