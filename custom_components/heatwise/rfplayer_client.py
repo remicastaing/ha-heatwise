@@ -22,19 +22,38 @@ _LOGGER = logging.getLogger(__name__)
 BAUDRATE = 115200
 IO_TIMEOUT = 5  # secondes
 # Une commande reçue pendant une émission la coupe (constaté le 2026-11-30 :
-# éclair rouge court, radiateur sans réaction). Les commandes passent donc
-# par une file (verrou FIFO de `async_send`) et sont espacées d'au moins
-# ce délai, qui couvre l'émission d'un ordre en BURST 3 avec de la marge.
+# éclair rouge court, radiateur sans réaction) : deux commandes radio sont
+# espacées d'au moins ce délai (verrou FIFO de `_async_write`).
 TRANSMIT_SECONDS = 3.0
-# Un récepteur X2D ignore toute trame reçue moins d'environ 1 min 30 après
-# la précédente (constaté le 2026-11-30, seuil entre 85 et 111 s, cf.
-# docs/rfplayer-x2d.md). Deux trames à la même identité radio sont donc
-# espacées d'au moins ce délai ; un ordre arrivé trop tôt attend son tour.
-MIN_FRAME_INTERVAL = 120.0
+
+# Quota d'émission du dongle (cf. docs/rfplayer-x2d.md, « Quota radio ») :
+# sur 868,35 MHz, 1 % du temps, soit 36 s d'émission par heure, rechargé
+# d'environ 10 ms par seconde. Quota épuisé : le dongle JETTE les trames
+# sans erreur sur la liaison série (un ordre partiel ne fait rien).
+QUOTA_REFILL_MS_PER_S = 10.0
+# Coût d'un ordre X2DGAS (3 trames × BURST) : mesuré ≈ 2,2 s en BURST 3 ;
+# estimé ≈ 0,75 s en BURST 1, arrondi avec de la marge.
+ORDER_COST_MS = 1000.0
+# Coût d'une association (une trame × BURST), avec de la marge.
+ASSOC_COST_MS = 500.0
+# Attente du quota restant demandé au dongle (`STATUS`).
+STATUS_TIMEOUT = 3.0
+STATUS_FREQUENCY = "868350Khz"
+# Marge ajoutée à l'attente de recharge avant de relire le quota.
+QUOTA_RETRY_MARGIN = 1.0
 
 
 class RFPlayerUnreachable(Exception):
     """Levée quand une commande n'a pas pu être remise au dongle."""
+
+
+class RFPlayerQuotaExceeded(Exception):
+    """Levée quand une association ne peut pas partir tout de suite : le
+    quota d'émission du dongle est épuisé. `wait` : secondes à attendre."""
+
+    def __init__(self, wait: float) -> None:
+        super().__init__(f"quota d'émission épuisé, réessayer dans {wait:.0f} s")
+        self.wait = wait
 
 
 class RFPlayerClient:
@@ -45,6 +64,9 @@ class RFPlayerClient:
     jamais d'exception (le dongle peut être absent au démarrage de Home
     Assistant, cf. `research.md`) ; seule une commande qui échoue lève
     `RFPlayerUnreachable`.
+
+    Les ordres aux radiateurs passent par une file unique réglée sur le
+    quota d'émission du dongle (`async_send_to`).
     """
 
     def __init__(self, port: str) -> None:
@@ -54,11 +76,14 @@ class RFPlayerClient:
         self._reader_task: asyncio.Task | None = None
         self._send_lock = asyncio.Lock()
         self._next_send_at = 0.0
-        # File par identité radio (cf. MIN_FRAME_INTERVAL).
-        self.min_frame_interval = MIN_FRAME_INTERVAL
-        self._last_frame_at: dict[int, float] = {}
-        self._pending: dict[int, list[tuple[str, bool]]] = {}
-        self._flush_tasks: dict[int, asyncio.Task] = {}
+        self._status_waiter: asyncio.Future[float] | None = None
+        # File unique : clé (identité, "heat" | "dissoc") -> (commande,
+        # prioritaire). L'ordre d'insertion est l'ordre d'arrivée.
+        self._queue: dict[tuple[int, str], tuple[str, bool]] = {}
+        self._flush_task: asyncio.Task | None = None
+        # Dernier ordre de chauffe émis par identité : un ordre identique
+        # est un renvoi (non prioritaire), un ordre différent un changement.
+        self._last_heat: dict[int, str] = {}
 
     async def async_connect(self) -> None:
         """Tente d'ouvrir la connexion. Échec journalisé, jamais levé :
@@ -72,12 +97,10 @@ class RFPlayerClient:
         """Ferme la connexion et abandonne les ordres en attente (arrêt
         de l'intégration : le démarrage suivant arrête tous les
         radiateurs, et les renvois périodiques rattrapent le reste)."""
-        tasks = list(self._flush_tasks.values())
-        self._flush_tasks.clear()
-        self._pending.clear()
-        for task in tasks:
+        task, self._flush_task = self._flush_task, None
+        self._queue.clear()
+        if task is not None and not task.done():
             task.cancel()
-        for task in tasks:
             try:
                 await task
             except asyncio.CancelledError:
@@ -108,6 +131,10 @@ class RFPlayerClient:
                     self._reader, self._writer = await serialx.open_serial_connection(
                         url=self._port, baudrate=BAUDRATE
                     )
+                    # Le répéteur, actif par défaut au démarrage du dongle,
+                    # réémet ce qu'il capte et consomme le quota d'émission.
+                    self._writer.write(b"ZIA++REPEATER OFF\r")
+                    await self._writer.drain()
             except (OSError, serialx.SerialException, asyncio.TimeoutError) as err:
                 self._reader = None
                 self._writer = None
@@ -120,10 +147,11 @@ class RFPlayerClient:
 
     async def _async_read_replies(self, reader: asyncio.StreamReader) -> None:
         """Lit en continu ce que renvoie le dongle : sans lecture, ses
-        réponses et les trames qu'il capte s'accumulent dans les tampons.
-        Journalisé pour le diagnostic ; une erreur du dongle (`ERROR`)
-        est un avertissement."""
+        réponses s'accumulent dans les tampons. Journalisé pour le
+        diagnostic ; une erreur du dongle (`ERROR`) est un avertissement.
+        Repère aussi le quota restant dans la réponse à `STATUS`."""
         buffer = b""
+        in_frequency = False
         try:
             while True:
                 chunk = await reader.read(1024)
@@ -139,25 +167,34 @@ class RFPlayerClient:
                         _LOGGER.warning("Réponse du dongle RFPlayer : %s", text)
                     else:
                         _LOGGER.debug("Réponse du dongle RFPlayer : %s", text)
+                    if text.startswith("Frequency:"):
+                        in_frequency = STATUS_FREQUENCY in text
+                    elif in_frequency and "remainDC:" in text:
+                        in_frequency = False
+                        self._resolve_status(text)
         except (OSError, serialx.SerialException) as err:
             _LOGGER.debug("Lecture du dongle RFPlayer interrompue : %s", err)
 
-    async def async_send(self, command: str) -> None:
-        """Envoie une commande brute (déjà préfixée `ZIA++`, cf.
-        `x2d_protocol.py`) au dongle.
+    def _resolve_status(self, text: str) -> None:
+        waiter = self._status_waiter
+        if waiter is None or waiter.done():
+            return
+        try:
+            value = text.split("remainDC:", 1)[1].strip().split("ms", 1)[0]
+            waiter.set_result(float(value))
+        except (IndexError, ValueError):
+            _LOGGER.debug("Quota du dongle illisible : %s", text)
 
-        Lève `RFPlayerUnreachable` si la connexion ne peut pas être
-        (ré)ouverte ou si l'écriture échoue.
-        """
-        # File d'attente : chaque appelant attend son tour (asyncio.Lock
-        # sert dans l'ordre d'arrivée) puis la fin de l'émission précédente.
-        # L'appelant reste bloqué jusqu'à l'écriture de sa commande, pour
-        # recevoir `RFPlayerUnreachable` si elle n'a pas pu partir.
+    async def _async_write(self, command: str, *, radio: bool) -> None:
+        # Chaque appelant attend son tour (asyncio.Lock sert dans l'ordre
+        # d'arrivée) puis, pour une commande radio, la fin de l'émission
+        # précédente.
         async with self._send_lock:
             loop = asyncio.get_running_loop()
-            delay = self._next_send_at - loop.time()
-            if delay > 0:
-                await asyncio.sleep(delay)
+            if radio:
+                delay = self._next_send_at - loop.time()
+                if delay > 0:
+                    await asyncio.sleep(delay)
             writer = await self._async_ensure_open()
             _LOGGER.debug("Commande envoyée au dongle RFPlayer : %s", command)
             try:
@@ -167,92 +204,151 @@ class RFPlayerClient:
             except (OSError, serialx.SerialException, asyncio.TimeoutError) as err:
                 await self._async_disconnect()
                 raise RFPlayerUnreachable(str(err)) from err
-            # La commande suivante attendra la fin de cette émission.
-            self._next_send_at = loop.time() + TRANSMIT_SECONDS
+            if radio:
+                self._next_send_at = loop.time() + TRANSMIT_SECONDS
+
+    async def async_send(self, command: str) -> None:
+        """Envoie une commande brute (déjà préfixée `ZIA++`, cf.
+        `x2d_protocol.py`) au dongle, sans passer par la file.
+
+        Lève `RFPlayerUnreachable` si la connexion ne peut pas être
+        (ré)ouverte ou si l'écriture échoue.
+        """
+        await self._async_write(command, radio=True)
+
+    async def async_remaining_quota_ms(self) -> float | None:
+        """Quota d'émission restant sur 868,35 MHz (ms), lu dans la réponse
+        à `STATUS` (sans émission radio). `None` si le dongle ne répond pas
+        à temps : l'appelant envoie alors sans vérifier."""
+        loop = asyncio.get_running_loop()
+        waiter: asyncio.Future[float] = loop.create_future()
+        self._status_waiter = waiter
+        try:
+            await self._async_write("ZIA++STATUS", radio=False)
+            if self._reader is None:
+                return None
+            async with asyncio.timeout(STATUS_TIMEOUT):
+                return await waiter
+        except (RFPlayerUnreachable, TimeoutError):
+            return None
+        finally:
+            if self._status_waiter is waiter:
+                self._status_waiter = None
 
     async def async_send_to(
-        self, transmitter_id: int, command: str, *, replaceable: bool = False
+        self, transmitter_id: int, command: str, *, kind: str = "heat"
     ) -> float:
-        """Envoie une commande destinée à une identité radio, en respectant
-        `min_frame_interval` depuis la trame précédente à cette identité.
+        """Envoie une commande destinée à un radiateur en respectant le
+        quota d'émission du dongle.
 
-        Si l'identité peut recevoir tout de suite, la commande part
-        aussitôt (`RFPlayerUnreachable` propagée) et la fonction renvoie
-        0. Sinon elle est mise en file et partira à son tour : la fonction
-        renvoie le délai estimé, en secondes ; un échec à ce moment-là est
-        journalisé. Un ordre de chauffe (`replaceable`) remplace l'ordre
-        de chauffe en attente en fin de file : seul le dernier état
-        demandé part.
+        `kind` : « heat » (ordre de chauffe), « dissoc » ou « assoc ».
+
+        File vide et quota suffisant : la commande part aussitôt
+        (`RFPlayerUnreachable` propagée) et la fonction renvoie 0. Sinon
+        elle attend dans la file et la fonction renvoie le délai estimé, en
+        secondes ; un échec au moment de l'envoi est journalisé. Un ordre
+        de chauffe remplace l'ordre de chauffe déjà en attente pour ce
+        radiateur (seul le dernier état demandé part). Les changements
+        d'état passent avant les renvois (ordre identique au dernier émis) ;
+        les commandes d'un même radiateur restent dans leur ordre d'arrivée.
+
+        Une association part tout de suite (le récepteur l'attend au moment
+        où l'utilisateur la demande) et rend caducs les ordres en attente
+        pour ce radiateur ; quota insuffisant : `RFPlayerQuotaExceeded`.
         """
-        loop = asyncio.get_running_loop()
-        pending = self._pending.get(transmitter_id)
-        ready_at = self._last_frame_at.get(transmitter_id, float("-inf")) + self.min_frame_interval
-        if not pending and loop.time() >= ready_at:
+        if kind == "assoc":
+            for key in [k for k in self._queue if k[0] == transmitter_id]:
+                del self._queue[key]
+            self._last_heat.pop(transmitter_id, None)
+            remaining = await self.async_remaining_quota_ms()
+            if remaining is not None and remaining < ASSOC_COST_MS:
+                raise RFPlayerQuotaExceeded(_refill_seconds(ASSOC_COST_MS - remaining))
             await self.async_send(command)
-            self._last_frame_at[transmitter_id] = loop.time()
             return 0.0
 
-        pending = self._pending.setdefault(transmitter_id, [])
-        if replaceable and pending and pending[-1][1]:
-            pending[-1] = (command, True)
+        priority = kind != "heat" or command != self._last_heat.get(transmitter_id)
+        remaining: float | None = None
+        if not self._queue:
+            remaining = await self.async_remaining_quota_ms()
+            if remaining is None or remaining >= ORDER_COST_MS:
+                await self._async_send_order(transmitter_id, command, kind)
+                return 0.0
+
+        key = (transmitter_id, kind)
+        if key in self._queue:
+            _, was_priority = self._queue[key]
+            self._queue[key] = (command, priority or was_priority)
         else:
-            pending.append((command, replaceable))
+            self._queue[key] = (command, priority)
         _LOGGER.debug(
-            "Commande en attente pour l'identité %s (trame précédente trop "
-            "récente) : %s",
+            "Commande en attente (quota d'émission du dongle) pour l'identité %s : %s",
             transmitter_id,
             command,
         )
-        task = self._flush_tasks.get(transmitter_id)
-        if task is None or task.done():
-            self._flush_tasks[transmitter_id] = loop.create_task(
-                self._async_flush(transmitter_id)
-            )
-        return max(0.0, ready_at - loop.time()) + (len(pending) - 1) * self.min_frame_interval
+        if self._flush_task is None or self._flush_task.done():
+            self._flush_task = asyncio.get_running_loop().create_task(self._async_flush())
+        position = list(self._queue).index(key)
+        deficit = 0.0 if remaining is None else max(0.0, ORDER_COST_MS - remaining)
+        return _refill_seconds(deficit + position * ORDER_COST_MS)
 
-    async def _async_flush(self, transmitter_id: int) -> None:
-        loop = asyncio.get_running_loop()
-        pending = self._pending.get(transmitter_id)
-        while pending:
-            ready_at = (
-                self._last_frame_at.get(transmitter_id, float("-inf"))
-                + self.min_frame_interval
-            )
-            delay = ready_at - loop.time()
-            if delay > 0:
-                await asyncio.sleep(delay)
-            command, _ = pending.pop(0)
+    async def _async_send_order(self, transmitter_id: int, command: str, kind: str) -> None:
+        await self.async_send(command)
+        if kind == "heat":
+            self._last_heat[transmitter_id] = command
+
+    def _next_key(self) -> tuple[int, str]:
+        """Premier changement d'état qui n'a pas, devant lui, une commande
+        du même radiateur ; à défaut, la plus ancienne commande."""
+        seen: set[int] = set()
+        for key, (_, priority) in self._queue.items():
+            if priority and key[0] not in seen:
+                return key
+            seen.add(key[0])
+        return next(iter(self._queue))
+
+    async def _async_flush(self) -> None:
+        while self._queue:
+            remaining = await self.async_remaining_quota_ms()
+            if remaining is not None and remaining < ORDER_COST_MS:
+                await asyncio.sleep(_refill_seconds(ORDER_COST_MS - remaining) + QUOTA_RETRY_MARGIN)
+                continue
+            key = self._next_key()
+            command, _ = self._queue.pop(key)
             try:
-                await self.async_send(command)
+                await self._async_send_order(key[0], command, key[1])
             except RFPlayerUnreachable:
                 _LOGGER.warning(
                     "Dongle injoignable : commande en attente non envoyée à "
                     "l'identité %s : %s",
-                    transmitter_id,
+                    key[0],
                     command,
                 )
-            self._last_frame_at[transmitter_id] = loop.time()
-        self._pending.pop(transmitter_id, None)
-        self._flush_tasks.pop(transmitter_id, None)
+            if remaining is None:
+                # Quota inconnu : on suppose qu'il était juste suffisant.
+                await asyncio.sleep(_refill_seconds(ORDER_COST_MS))
+        self._flush_task = None
 
     async def async_pair(self, transmitter_id: int) -> float:
         """Associe le dongle (voie TH) au radiateur portant cette identité
-        radio (FR-005)."""
+        radio (FR-005). `RFPlayerQuotaExceeded` si le quota est épuisé."""
         return await self.async_send_to(
-            transmitter_id, x2d_protocol.encode_assoc(transmitter_id)
+            transmitter_id, x2d_protocol.encode_assoc(transmitter_id), kind="assoc"
         )
 
     async def async_unpair(self, transmitter_id: int) -> float:
         """Dissocie le radiateur (abandon d'un appairage, FR-012)."""
         return await self.async_send_to(
-            transmitter_id, x2d_protocol.encode_dissoc(transmitter_id)
+            transmitter_id, x2d_protocol.encode_dissoc(transmitter_id), kind="dissoc"
         )
 
     async def async_set_heating(self, transmitter_id: int, *, heating: bool) -> float:
         """Envoie l'ordre de marche/arrêt de la chauffe (FR-017). Renvoie
-        le délai avant émission (0 si l'ordre est parti)."""
+        le délai estimé avant émission (0 si l'ordre est parti)."""
         return await self.async_send_to(
-            transmitter_id,
-            x2d_protocol.encode_heat_order(transmitter_id, heating=heating),
-            replaceable=True,
+            transmitter_id, x2d_protocol.encode_heat_order(transmitter_id, heating=heating)
         )
+
+
+def _refill_seconds(missing_ms: float) -> float:
+    """Temps de recharge du quota pour `missing_ms` d'émission."""
+    return missing_ms / QUOTA_REFILL_MS_PER_S

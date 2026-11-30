@@ -32,7 +32,7 @@ STORAGE_VERSION = 1
 STORAGE_KEY = f"{DOMAIN}.radiators"
 MAX_TRANSMITTER_ID = 255
 # FR-020 (spec 003) : 1 h fixe. Depuis la spec 011 (FR-002, FR-010), la
-# chauffe manuelle est renvoyée toutes les 5 min par le `Regulator`, mais
+# chauffe manuelle est renvoyée périodiquement par le `Regulator`, mais
 # jamais prolongée au-delà d'1 h après la dernière action.
 MANUAL_HEATING_SECONDS = 3600
 

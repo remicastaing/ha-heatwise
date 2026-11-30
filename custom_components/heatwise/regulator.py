@@ -4,7 +4,7 @@ Le `Regulator` relie Home Assistant à la décision pure de
 `regulation.py` : il collecte les entrées de chaque pièce (consigne de
 la programmation, mesure de la sonde), applique la décision à tous les
 radiateurs de la pièce via `radiators.async_apply_regulation`, renvoie
-l'ordre courant de chaque radiateur toutes les 5 min (spec 011 : pièces
+l'ordre courant de chaque radiateur toutes les 20 min (spec 011 : pièces
 régulées, suspendues, sans sonde et radiateurs sans pièce), suspend une
 pièce 1 h après une action manuelle, exécute l'échéance des chauffes
 manuelles sous son verrou, et expose l'état de chaque pièce au panneau.
@@ -361,7 +361,7 @@ class Regulator:
                 on_expire=self.async_manual_expired,
             )
             state = self._suspend(radiator["room_id"])
-            # Spec 011 (R2) : premier renvoi 5 min après l'ordre manuel.
+            # Spec 011 (R2) : premier renvoi une période après l'ordre manuel.
             state.last_sent[radiator_id] = dt_util.now()
         self._fire([radiator["room_id"]])
         return radiator
@@ -674,7 +674,7 @@ class Regulator:
     ) -> None:
         """Radiateurs sans pièce : arrêt immédiat s'ils chauffent (principe
         I, spec 009 FR-012, FR-015), puis renvoi de l'arrêt toutes les
-        5 min (spec 011 FR-002). En cas d'échec, l'état reste inchangé et
+        `REGULATION_RESEND` (spec 011 FR-002). En cas d'échec, l'état reste inchangé et
         l'arrêt est retenté à l'évaluation suivante (tick de 60 s) ; la
         minuterie de chauffe manuelle éventuelle n'est annulée qu'après un
         arrêt transmis."""
@@ -773,7 +773,7 @@ class Regulator:
         if decision.reason == Reason.NO_SENSOR:
             # Pièce non régulée (FR-002 de la spec 008) : jamais de chauffe
             # hors suspension manuelle. Spec 011 (FR-002) : l'arrêt est
-            # renvoyé toutes les 5 min ; il est forcé quand la sonde vient
+            # renvoyé à chaque période ; il est forcé quand la sonde vient
             # d'être retirée d'une pièce régulée.
             await self._async_send(
                 state,

@@ -28,8 +28,9 @@ suppression d'une pièce depuis le panneau
 (`specs/009-heatwise-renommer-supprimer-piece/`), l'historique
 des températures et de l'hygrométrie
 (`specs/010-heatwise-historique-mesures/`), et enfin la chauffe 1 h d'une
-pièce, l'affichage de la version et des mises à jour, et le renvoi des
-ordres toutes les 5 min (`specs/011-heatwise-panneau-maj-chauffe/`),
+pièce, l'affichage de la version et des mises à jour, et le renvoi
+périodique des ordres (`specs/011-heatwise-panneau-maj-chauffe/`, 20 min
+depuis la 0.0.26),
 l'assistant IA via MCP (`specs/012-heatwise-mcp-llm-api/`) et la
 température extérieure avec l'historique de toute la maison
 (`specs/013-heatwise-banc-thermique/`).
@@ -299,7 +300,7 @@ une itération future a besoin d'automatisations ou de cartes Lovelace).
 - Le récepteur X2D coupe lui-même le chauffage s'il ne reçoit plus aucun
   ordre pendant une heure. Heatwise limite toute chauffe manuelle à 1 h
   après la dernière action (arrêt explicite envoyé à l'échéance). Pendant
-  cette heure, l'ordre de chauffe est renvoyé toutes les 5 min pour
+  cette heure, l'ordre de chauffe est renvoyé toutes les 20 min pour
   rattraper une trame perdue ; conséquence acceptée : si Heatwise cessait
   d'émettre juste après un renvoi, la coupure matérielle n'interviendrait
   qu'une heure plus tard (environ 2 h de chauffe au pire).
@@ -314,9 +315,16 @@ une itération future a besoin d'automatisations ou de cartes Lovelace).
   inconnue, non numérique ou muette depuis plus d'une heure ; l'ordre
   courant de chaque radiateur (marche comme arrêt, y compris pour les
   pièces sans sonde et les radiateurs sans pièce, qui reçoivent l'arrêt)
-  est renvoyé toutes les 5 min, bien avant la coupure matérielle d'1 h,
-  ce qui rattrape les trames perdues en moins de 6 min. Limite acceptée : une sonde défaillante qui envoie
+  est renvoyé toutes les 20 min, avant la coupure matérielle d'1 h. Limite acceptée : une sonde défaillante qui envoie
   régulièrement une valeur trop basse ferait chauffer la pièce.
+- Quota d'émission du dongle : sur 868 MHz, le RFPlayer ne peut émettre
+  que 36 s par heure (1 %, limite légale) et **jette sans prévenir** les
+  trames au-delà. Un ordre de chauffe coûte environ 1 s. Heatwise lit le
+  quota restant (`STATUS`) avant chaque ordre ; s'il ne suffit pas, l'ordre
+  attend dans une file unique (les changements d'état avant les renvois,
+  le dernier ordre d'un radiateur remplaçant celui en attente). Une
+  association refusée faute de quota affiche le temps à attendre. Le
+  répéteur du dongle est coupé à chaque connexion.
 - Si le dongle RFPlayer est injoignable, aucun radiateur n'est ajouté et
   aucun ordre de chauffe/arrêt n'est considéré comme appliqué : un
   message d'erreur clair est affiché dans le panneau.

@@ -6,6 +6,7 @@ contracts/websocket-api.md, specs 002 à 006).
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 import voluptuous as vol
@@ -36,7 +37,7 @@ from .regulator import (
     parse_temporary_end,
     temporary_target_error,
 )
-from .rfplayer_client import RFPlayerClient, RFPlayerUnreachable
+from .rfplayer_client import RFPlayerClient, RFPlayerQuotaExceeded, RFPlayerUnreachable
 from .rooms import InvalidRoomNameError
 
 
@@ -154,6 +155,15 @@ async def handle_pair_radiator(hass, connection, msg):
 
     try:
         await client.async_pair(transmitter_id)
+    except RFPlayerQuotaExceeded as err:
+        # Quota d'émission du dongle épuisé : l'association serait jetée.
+        connection.send_error(
+            msg["id"],
+            "rfplayer_quota_exceeded",
+            "Le dongle a atteint sa limite d'émission radio ; réessayez dans "
+            f"{math.ceil(err.wait)} s.",
+        )
+        return
     except RFPlayerUnreachable:
         connection.send_error(
             msg["id"], "rfplayer_unreachable", "Le dongle RFPlayer est injoignable."

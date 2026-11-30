@@ -1662,6 +1662,8 @@ class HeatwisePanel extends LitElement {
         return "Aucun dongle RFPlayer configuré : reconfigurez l'intégration Heatwise pour renseigner son port.";
       case "rfplayer_unreachable":
         return "Le dongle RFPlayer est injoignable. Vérifiez qu'il est bien branché.";
+      case "rfplayer_quota_exceeded":
+        return err.message;
       case "room_not_found":
         return "Cette pièce n'existe plus.";
       case "no_transmitter_id_available":

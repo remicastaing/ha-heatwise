@@ -45,10 +45,12 @@ EVENT_REGULATION_UPDATED = "heatwise_regulation_updated"
 SIGNAL_RADIATORS_CHANGED = "heatwise_radiators_changed"
 # Réévaluation au moins chaque minute à défaut d'événement (FR-007).
 REGULATION_TICK = timedelta(seconds=60)
-# Renvoi de l'ordre courant de chaque radiateur, bien en dessous de la
-# coupure matérielle d'1 h du récepteur X2D, pour rattraper vite une trame
-# perdue (spec 011 FR-001 : 5 min, au lieu des 15 min de la spec 008).
-REGULATION_RESEND = timedelta(minutes=5)
+# Renvoi de l'ordre courant de chaque radiateur, sous la coupure matérielle
+# d'1 h du récepteur X2D. 20 min (5 min en spec 011) : le quota d'émission
+# du dongle (36 s/h sur 868,35 MHz, ≈ 1 s par ordre) ne permet pas plus
+# d'une quarantaine d'ordres par heure, tous radiateurs confondus
+# (constaté le 2026-11-30, cf. docs/rfplayer-x2d.md).
+REGULATION_RESEND = timedelta(minutes=20)
 # Suspension de la régulation d'une pièce après une action manuelle
 # (FR-015, research R6).
 MANUAL_SUSPENSION = timedelta(hours=1)
