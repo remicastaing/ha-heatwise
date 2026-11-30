@@ -111,12 +111,15 @@ dongle ci-dessus) :
       thermostat qui pilote actuellement ce radiateur) → « C'est fait » ;
    2. vérifier que le voyant TH du récepteur passe au vert fixe, puis
       « Appairage réussi » (ou « Réessayer »/« Abandonner » sinon) ;
-   3. **test de chauffe** : Heatwise envoie un ordre de chauffe ; vérifier
-      que le voyant rouge du récepteur s'allume (« Oui »), puis qu'il
-      s'éteint après l'ordre d'arrêt (« Oui »). Sur « Non », renvoyer
-      l'ordre, reprendre l'appairage ou abandonner. Le radiateur est arrêté
-      de lui-même au plus tard 2 min après l'ordre de chauffe (même si le
-      panneau est fermé) ; abandonner l'arrête puis le dissocie ;
+   3. **test de chauffe** (facultatif, « Passer le test » pour l'éviter,
+      environ 3 min) : Heatwise envoie un ordre de chauffe ; vérifier que
+      le voyant rouge du récepteur s'allume (« Oui »), puis qu'il s'éteint
+      après l'ordre d'arrêt (« Oui »). Le récepteur ignore un ordre reçu
+      moins de 2 min après le précédent : le panneau affiche le temps
+      d'attente avant chaque ordre. Sur « Non », renvoyer l'ordre, reprendre
+      l'appairage ou abandonner. Le radiateur est arrêté de lui-même au plus
+      tard 2 min 30 après l'ordre de chauffe (même si le panneau est
+      fermé) ; abandonner l'arrête puis le dissocie ;
    4. ajuster le nom proposé par défaut (« <pièce> n°x ») si besoin, puis
       « Enregistrer ».
 4. Le bouton « paramètres » (icône ⚙) de chaque pièce liste ses

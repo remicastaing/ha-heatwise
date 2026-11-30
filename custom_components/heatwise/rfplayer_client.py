@@ -26,6 +26,11 @@ IO_TIMEOUT = 5  # secondes
 # par une file (verrou FIFO de `async_send`) et sont espacées d'au moins
 # ce délai, qui couvre l'émission d'un ordre en BURST 3 avec de la marge.
 TRANSMIT_SECONDS = 3.0
+# Un récepteur X2D ignore toute trame reçue moins d'environ 1 min 30 après
+# la précédente (constaté le 2026-11-30, seuil entre 85 et 111 s, cf.
+# docs/rfplayer-x2d.md). Deux trames à la même identité radio sont donc
+# espacées d'au moins ce délai ; un ordre arrivé trop tôt attend son tour.
+MIN_FRAME_INTERVAL = 120.0
 
 
 class RFPlayerUnreachable(Exception):
@@ -49,6 +54,11 @@ class RFPlayerClient:
         self._reader_task: asyncio.Task | None = None
         self._send_lock = asyncio.Lock()
         self._next_send_at = 0.0
+        # File par identité radio (cf. MIN_FRAME_INTERVAL).
+        self.min_frame_interval = MIN_FRAME_INTERVAL
+        self._last_frame_at: dict[int, float] = {}
+        self._pending: dict[int, list[tuple[str, bool]]] = {}
+        self._flush_tasks: dict[int, asyncio.Task] = {}
 
     async def async_connect(self) -> None:
         """Tente d'ouvrir la connexion. Échec journalisé, jamais levé :
@@ -59,6 +69,22 @@ class RFPlayerClient:
             _LOGGER.warning("Dongle RFPlayer injoignable sur %s", self._port)
 
     async def async_close(self) -> None:
+        """Ferme la connexion et abandonne les ordres en attente (arrêt
+        de l'intégration : le démarrage suivant arrête tous les
+        radiateurs, et les renvois périodiques rattrapent le reste)."""
+        tasks = list(self._flush_tasks.values())
+        self._flush_tasks.clear()
+        self._pending.clear()
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        await self._async_disconnect()
+
+    async def _async_disconnect(self) -> None:
         writer, self._writer = self._writer, None
         self._reader = None
         task, self._reader_task = self._reader_task, None
@@ -139,20 +165,94 @@ class RFPlayerClient:
                     writer.write(f"{command}\r".encode())
                     await writer.drain()
             except (OSError, serialx.SerialException, asyncio.TimeoutError) as err:
-                await self.async_close()
+                await self._async_disconnect()
                 raise RFPlayerUnreachable(str(err)) from err
             # La commande suivante attendra la fin de cette émission.
             self._next_send_at = loop.time() + TRANSMIT_SECONDS
 
-    async def async_pair(self, transmitter_id: int) -> None:
+    async def async_send_to(
+        self, transmitter_id: int, command: str, *, replaceable: bool = False
+    ) -> float:
+        """Envoie une commande destinée à une identité radio, en respectant
+        `min_frame_interval` depuis la trame précédente à cette identité.
+
+        Si l'identité peut recevoir tout de suite, la commande part
+        aussitôt (`RFPlayerUnreachable` propagée) et la fonction renvoie
+        0. Sinon elle est mise en file et partira à son tour : la fonction
+        renvoie le délai estimé, en secondes ; un échec à ce moment-là est
+        journalisé. Un ordre de chauffe (`replaceable`) remplace l'ordre
+        de chauffe en attente en fin de file : seul le dernier état
+        demandé part.
+        """
+        loop = asyncio.get_running_loop()
+        pending = self._pending.get(transmitter_id)
+        ready_at = self._last_frame_at.get(transmitter_id, float("-inf")) + self.min_frame_interval
+        if not pending and loop.time() >= ready_at:
+            await self.async_send(command)
+            self._last_frame_at[transmitter_id] = loop.time()
+            return 0.0
+
+        pending = self._pending.setdefault(transmitter_id, [])
+        if replaceable and pending and pending[-1][1]:
+            pending[-1] = (command, True)
+        else:
+            pending.append((command, replaceable))
+        _LOGGER.debug(
+            "Commande en attente pour l'identité %s (trame précédente trop "
+            "récente) : %s",
+            transmitter_id,
+            command,
+        )
+        task = self._flush_tasks.get(transmitter_id)
+        if task is None or task.done():
+            self._flush_tasks[transmitter_id] = loop.create_task(
+                self._async_flush(transmitter_id)
+            )
+        return max(0.0, ready_at - loop.time()) + (len(pending) - 1) * self.min_frame_interval
+
+    async def _async_flush(self, transmitter_id: int) -> None:
+        loop = asyncio.get_running_loop()
+        pending = self._pending.get(transmitter_id)
+        while pending:
+            ready_at = (
+                self._last_frame_at.get(transmitter_id, float("-inf"))
+                + self.min_frame_interval
+            )
+            delay = ready_at - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            command, _ = pending.pop(0)
+            try:
+                await self.async_send(command)
+            except RFPlayerUnreachable:
+                _LOGGER.warning(
+                    "Dongle injoignable : commande en attente non envoyée à "
+                    "l'identité %s : %s",
+                    transmitter_id,
+                    command,
+                )
+            self._last_frame_at[transmitter_id] = loop.time()
+        self._pending.pop(transmitter_id, None)
+        self._flush_tasks.pop(transmitter_id, None)
+
+    async def async_pair(self, transmitter_id: int) -> float:
         """Associe le dongle (voie TH) au radiateur portant cette identité
         radio (FR-005)."""
-        await self.async_send(x2d_protocol.encode_assoc(transmitter_id))
+        return await self.async_send_to(
+            transmitter_id, x2d_protocol.encode_assoc(transmitter_id)
+        )
 
-    async def async_unpair(self, transmitter_id: int) -> None:
+    async def async_unpair(self, transmitter_id: int) -> float:
         """Dissocie le radiateur (abandon d'un appairage, FR-012)."""
-        await self.async_send(x2d_protocol.encode_dissoc(transmitter_id))
+        return await self.async_send_to(
+            transmitter_id, x2d_protocol.encode_dissoc(transmitter_id)
+        )
 
-    async def async_set_heating(self, transmitter_id: int, *, heating: bool) -> None:
-        """Envoie l'ordre de marche/arrêt de la chauffe (FR-017)."""
-        await self.async_send(x2d_protocol.encode_heat_order(transmitter_id, heating=heating))
+    async def async_set_heating(self, transmitter_id: int, *, heating: bool) -> float:
+        """Envoie l'ordre de marche/arrêt de la chauffe (FR-017). Renvoie
+        le délai avant émission (0 si l'ordre est parti)."""
+        return await self.async_send_to(
+            transmitter_id,
+            x2d_protocol.encode_heat_order(transmitter_id, heating=heating),
+            replaceable=True,
+        )

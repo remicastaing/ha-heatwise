@@ -261,11 +261,13 @@ async def handle_test_radiator_heating(hass, connection, msg):
     transmitter_id = msg["transmitter_id"]
     try:
         if msg["heating"]:
-            expires_in = await radiators_module.async_start_heating_test(
+            expires_in, delay = await radiators_module.async_start_heating_test(
                 hass, client, transmitter_id
             )
         else:
-            await radiators_module.async_stop_heating_test(hass, client, transmitter_id)
+            delay = await radiators_module.async_stop_heating_test(
+                hass, client, transmitter_id
+            )
             expires_in = 0
     except radiators_module.RFPlayerNotConfiguredError:
         connection.send_error(
@@ -285,7 +287,12 @@ async def handle_test_radiator_heating(hass, connection, msg):
         )
         return
     connection.send_result(
-        msg["id"], {"heating": msg["heating"], "expires_in": expires_in}
+        msg["id"],
+        {
+            "heating": msg["heating"],
+            "expires_in": round(expires_in),
+            "delay": round(delay),
+        },
     )
 
 

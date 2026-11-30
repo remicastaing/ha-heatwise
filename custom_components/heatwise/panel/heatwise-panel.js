@@ -1752,16 +1752,16 @@ class HeatwisePanel extends LitElement {
         room_id: room.room_id,
         success: true,
       });
-      // Spec 014 : test de chauffe avant le nommage ; le nom par défaut
-      // est gardé pour l'écran de nommage.
+      // Spec 014 : test de chauffe proposé avant le nommage, facultatif
+      // (il dure environ 3 min, cf. _renderHeatingTestDialog) ; le nom par
+      // défaut est gardé pour l'écran de nommage.
       this._pairing = {
         room,
-        step: "test_on",
+        step: "test_offer",
         transmitterId,
         name: response.default_name,
         error: null,
       };
-      await this._startHeatingTest();
     } catch (err) {
       this._pairing = {
         room,
@@ -1785,7 +1785,7 @@ class HeatwisePanel extends LitElement {
   _heatingTestMayBeOn() {
     const pairing = this._pairing;
     if (!pairing || pairing.transmitterId == null) return false;
-    if (!pairing.step.startsWith("test_")) return false;
+    if (!pairing.step.startsWith("test_") || pairing.step === "test_offer") return false;
     return !(pairing.step === "test_off" && pairing.sent);
   }
 
@@ -1809,10 +1809,14 @@ class HeatwisePanel extends LitElement {
     };
     try {
       const response = await this._sendHeatingTest(true);
+      // `delay` : l'ordre attend son tour quand la trame précédente à ce
+      // récepteur est trop récente (il l'ignorerait), par exemple juste
+      // après l'association.
       this._pairing = {
         ...this._pairing,
         busy: false,
         sent: true,
+        onAt: Date.now() + (response.delay || 0) * 1000,
         expiresAt: Date.now() + response.expires_in * 1000,
       };
       this._heatingTestTimer = setInterval(() => this._tickHeatingTest(), 1000);
@@ -1827,6 +1831,12 @@ class HeatwisePanel extends LitElement {
 
   _tickHeatingTest() {
     const pairing = this._pairing;
+    if (pairing && pairing.step === "test_off" && pairing.sent) {
+      // Compte à rebours de l'ordre d'arrêt en attente.
+      if (!pairing.offAt || Date.now() >= pairing.offAt) this._clearHeatingTestTimer();
+      this.requestUpdate();
+      return;
+    }
     if (!pairing || pairing.step !== "test_on") {
       this._clearHeatingTestTimer();
       return;
@@ -1851,8 +1861,12 @@ class HeatwisePanel extends LitElement {
       error: null,
     };
     try {
-      await this._sendHeatingTest(false);
-      this._pairing = { ...this._pairing, busy: false, sent: true };
+      const response = await this._sendHeatingTest(false);
+      const offAt = Date.now() + (response.delay || 0) * 1000;
+      this._pairing = { ...this._pairing, busy: false, sent: true, offAt };
+      if (offAt > Date.now()) {
+        this._heatingTestTimer = setInterval(() => this._tickHeatingTest(), 1000);
+      }
     } catch (err) {
       this._pairing = {
         ...this._pairing,
@@ -1860,6 +1874,10 @@ class HeatwisePanel extends LitElement {
         error: this._pairingErrorMessage(err),
       };
     }
+  }
+
+  _skipHeatingTest() {
+    this._pairing = { ...this._pairing, step: "name", busy: false, error: null };
   }
 
   _confirmHeatingOff() {
@@ -3640,7 +3658,8 @@ class HeatwisePanel extends LitElement {
   }
 
   _renderHeatingTestDialog() {
-    const { room, step, error, busy, sent, expiresAt } = this._pairing;
+    const { room, step, error, busy, sent, expiresAt, onAt, offAt } = this._pairing;
+    const secondsUntil = (at) => Math.max(0, Math.ceil(((at || 0) - Date.now()) / 1000));
     const abandon = html`
       <button class="button-secondary" ?disabled=${busy} @click=${this._abandonPairing}>
         Abandonner
@@ -3649,7 +3668,27 @@ class HeatwisePanel extends LitElement {
     let hints;
     let actions;
 
-    if (step === "test_on" && !sent) {
+    if (step === "test_offer") {
+      hints = html`
+        <p class="hint">
+          Appairage réussi. Vous pouvez vérifier le radiateur : Heatwise le fait
+          chauffer, puis l'arrête, et vous regardez le voyant rouge du récepteur.
+        </p>
+        <p class="hint">
+          Comptez environ 3 minutes : le récepteur ignore un ordre reçu moins de
+          2 minutes après le précédent, chaque ordre attend donc son tour.
+        </p>
+      `;
+      actions = html`
+        ${abandon}
+        <button class="button-secondary" @click=${this._skipHeatingTest}>
+          Passer le test
+        </button>
+        <button class="button-primary" @click=${this._startHeatingTest}>
+          Tester la chauffe
+        </button>
+      `;
+    } else if (step === "test_on" && !sent) {
       hints = busy
         ? html`<p class="hint">Envoi de l'ordre de chauffe…</p>`
         : html`<p class="hint">L'ordre de chauffe n'a pas pu être envoyé.</p>`;
@@ -3659,6 +3698,14 @@ class HeatwisePanel extends LitElement {
           Réessayer
         </button>
       `;
+    } else if (step === "test_on" && secondsUntil(onAt) > 0) {
+      hints = html`
+        <p class="hint">
+          L'ordre de chauffe partira dans ${secondsUntil(onAt)} s : le récepteur
+          ignore un ordre reçu trop peu de temps après le précédent.
+        </p>
+      `;
+      actions = html`${abandon}`;
     } else if (step === "test_on") {
       const remaining = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
       hints = html`
@@ -3695,6 +3742,14 @@ class HeatwisePanel extends LitElement {
           Réessayer
         </button>
       `;
+    } else if (step === "test_off" && secondsUntil(offAt) > 0) {
+      hints = html`
+        <p class="hint">
+          L'ordre d'arrêt partira dans ${secondsUntil(offAt)} s : le récepteur
+          ignore un ordre reçu moins de 2 minutes après le précédent.
+        </p>
+      `;
+      actions = html`${abandon}`;
     } else if (step === "test_off") {
       hints = html`
         <p class="hint">

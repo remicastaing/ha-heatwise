@@ -41,7 +41,7 @@ _TIMERS_KEY = f"{DOMAIN}_radiator_auto_off_timers"
 # Spec 014 : test de chauffe d'un radiateur fraîchement appairé, pas
 # encore enregistré. Arrêt automatique côté intégration (research R1),
 # jamais de renouvellement de l'ordre de chauffe (FR-012).
-HEATING_TEST_SECONDS = 120
+HEATING_TEST_SECONDS = 150
 _TEST_TIMERS_KEY = f"{DOMAIN}_heating_test_timers"
 # Identités en test persistées dans un `Store` à part (research R4) :
 # `async_force_stop_all` les arrête au démarrage. Séparé de
@@ -483,19 +483,22 @@ async def _async_check_unregistered(hass: HomeAssistant, transmitter_id: int) ->
 
 async def async_start_heating_test(
     hass: HomeAssistant, client: RFPlayerClient | None, transmitter_id: int
-) -> int:
+) -> tuple[float, float]:
     """Envoie l'ordre de chauffe de test à une identité pas encore
     enregistrée (spec 014, FR-002) et (ré)arme l'arrêt automatique.
 
     `RFPlayerUnreachable` est propagée sans rien changer (FR-009) : une
     minuterie déjà armée par un envoi précédent reste en place. Retourne
-    la durée avant l'arrêt automatique, en secondes.
+    `(durée avant l'arrêt automatique, délai avant l'émission du ON)`, en
+    secondes : juste après l'association, l'ordre attend son tour (le
+    récepteur ignore une trame trop proche de la précédente) et l'arrêt
+    automatique est décalé d'autant.
     """
     if client is None:
         raise RFPlayerNotConfiguredError()
     await _async_check_unregistered(hass, transmitter_id)
 
-    await client.async_set_heating(transmitter_id, heating=True)
+    delay = await client.async_set_heating(transmitter_id, heating=True)
     _cancel_test_timer(hass, transmitter_id)
     await _async_update_heating_tests(hass, add=transmitter_id)
 
@@ -520,32 +523,35 @@ async def async_start_heating_test(
             return
         await _async_update_heating_tests(hass, remove=transmitter_id)
 
-    unsub = async_call_later(hass, HEATING_TEST_SECONDS, _async_expire)
+    expires_in = HEATING_TEST_SECONDS + delay
+    unsub = async_call_later(hass, expires_in, _async_expire)
     hass.data.setdefault(_TEST_TIMERS_KEY, {})[transmitter_id] = _AutoOff(unsub, token)
-    return HEATING_TEST_SECONDS
+    return expires_in, delay
 
 
 async def _async_send_test_stop(
     hass: HomeAssistant, client: RFPlayerClient, transmitter_id: int
-) -> None:
-    await client.async_set_heating(transmitter_id, heating=False)
+) -> float:
+    delay = await client.async_set_heating(transmitter_id, heating=False)
     _cancel_test_timer(hass, transmitter_id)
     await _async_update_heating_tests(hass, remove=transmitter_id)
+    return delay
 
 
 async def async_stop_heating_test(
     hass: HomeAssistant, client: RFPlayerClient | None, transmitter_id: int
-) -> None:
+) -> float:
     """Envoie l'ordre d'arrêt du test de chauffe (spec 014, FR-003).
 
     Idempotent : accepté même sans test actif. Si l'envoi échoue
     (`RFPlayerUnreachable`, propagée), la minuterie reste armée et
-    l'identité persistée (FR-009).
+    l'identité persistée (FR-009). Retourne le délai avant l'émission de
+    l'arrêt (0 s'il est parti), en secondes.
     """
     if client is None:
         raise RFPlayerNotConfiguredError()
     await _async_check_unregistered(hass, transmitter_id)
-    await _async_send_test_stop(hass, client, transmitter_id)
+    return await _async_send_test_stop(hass, client, transmitter_id)
 
 
 async def async_abandon_pairing(
