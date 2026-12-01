@@ -15,8 +15,9 @@ import sqlite3
 import threading
 
 from .history import MeasurementPoint, RegulationState
+from .thermal import CycleInputs, RegulationRow
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS series (
@@ -55,6 +56,22 @@ CREATE TABLE IF NOT EXISTS radio_quota (
     remaining_ms INTEGER NOT NULL,
     sent_frames INTEGER NOT NULL,
     discarded_frames INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS regulation_mode (
+    series_id INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    requested TEXT NOT NULL,
+    effective TEXT NOT NULL,
+    reason TEXT,
+    PRIMARY KEY (series_id, at)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS forecast (
+    series_id INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    predicted_peak INTEGER NOT NULL,
+    latent INTEGER NOT NULL,
+    PRIMARY KEY (series_id, at, kind)
 ) WITHOUT ROWID;
 """
 
@@ -295,3 +312,88 @@ class HistoryStore:
         if before is not None and not (changes and changes[0][0] == start):
             changes.insert(0, (start, _state(before)))
         return changes
+
+    # --- Arrêt anticipé (spec 016, research R8) ---
+
+    def write_regulation_mode(
+        self, series_id: int, at: int, requested: str, effective: str, reason: str | None
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO regulation_mode VALUES (?, ?, ?, ?, ?)",
+                (series_id, at, requested, effective, reason),
+            )
+
+    def last_regulation_mode(
+        self, series_id: int
+    ) -> tuple[int, str, str, str | None] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT at, requested, effective, reason FROM regulation_mode"
+                " WHERE series_id = ? ORDER BY at DESC LIMIT 1",
+                (series_id,),
+            ).fetchone()
+        return tuple(row) if row else None
+
+    def read_regulation_modes(
+        self, series_id: int, start: int, end: int
+    ) -> list[tuple[int, str, str, str | None]]:
+        """Changements de `[start, end)`, précédés de la dernière ligne
+        antérieure à `start` (à son instant réel)."""
+        with self._lock:
+            before = self._conn.execute(
+                "SELECT at, requested, effective, reason FROM regulation_mode"
+                " WHERE series_id = ? AND at < ? ORDER BY at DESC LIMIT 1",
+                (series_id, start),
+            ).fetchone()
+            rows = self._conn.execute(
+                "SELECT at, requested, effective, reason FROM regulation_mode"
+                " WHERE series_id = ? AND at >= ? AND at < ? ORDER BY at",
+                (series_id, start, end),
+            ).fetchall()
+        return [tuple(row) for row in ([before] if before else []) + rows]
+
+    def write_forecast(
+        self, series_id: int, at: int, kind: str, predicted_peak: float, latent: float
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO forecast VALUES (?, ?, ?, ?, ?)",
+                (series_id, at, kind, round(predicted_peak * 100), round(latent * 1000)),
+            )
+
+    def read_forecasts(
+        self, series_id: int, start: int, end: int
+    ) -> list[tuple[int, str, float, float]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT at, kind, predicted_peak, latent FROM forecast"
+                " WHERE series_id = ? AND at >= ? AND at < ? ORDER BY at, kind",
+                (series_id, start, end),
+            ).fetchall()
+        return [(at, kind, peak / 100, latent / 1000) for at, kind, peak, latent in rows]
+
+    def read_cycle_inputs(self, series_id: int, start: int, end: int) -> CycleInputs:
+        """Entrées de l'apprentissage sur `[start, end)` : mesures brutes,
+        changements de régulation (précédés de l'état antérieur ramené à
+        `start`) et trames jetées cumulées du dongle."""
+        with self._lock:
+            measurements = self._conn.execute(
+                "SELECT start, duration, temperature FROM measurements"
+                " WHERE series_id = ? AND start >= ? AND start < ? ORDER BY start",
+                (series_id, start, end),
+            ).fetchall()
+            radio = self._conn.execute(
+                "SELECT at, discarded_frames FROM radio_quota"
+                " WHERE at >= ? AND at < ? ORDER BY at",
+                (start, end),
+            ).fetchall()
+        regulation = [
+            RegulationRow(at, state.target, state.heating, state.status, state.reason)
+            for at, state in self.read_regulation(series_id, start, end)
+        ]
+        return CycleInputs(
+            measurements=[(s, d, _to_float(t, 100)) for s, d, t in measurements],
+            regulation=regulation,
+            radio=[(at, count) for at, count in radio],
+        )

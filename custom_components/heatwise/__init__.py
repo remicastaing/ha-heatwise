@@ -10,7 +10,8 @@ restent disponibles, seules les commandes radiateurs répondent
 enregistrés sont forcés à l'arrêt (FR-021, principe I de la constitution),
 puis la régulation automatique démarre (spec 008, `regulator.py`) : elle
 ne rallume une pièce que sur une mesure valide de sa sonde. L'historique
-des mesures (spec 010, `history_recorder.py`) démarre en dernier.
+des mesures (spec 010, `history_recorder.py`) démarre ensuite, puis
+l'apprentissage thermique (spec 016, `thermal_learner.py`).
 """
 from __future__ import annotations
 
@@ -28,6 +29,7 @@ from .history_recorder import HistoryRecorder
 from .radio_quota import QuotaMonitor
 from .regulator import Regulator
 from .rfplayer_client import RFPlayerClient
+from .thermal_learner import ThermalLearner
 
 PANEL_DIR = Path(__file__).parent / "panel"
 STATIC_URL_PREFIX = "/heatwise_static"
@@ -79,6 +81,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await history.async_start()
     history_download.async_register(hass)
 
+    # Spec 016 : apprentissage thermique des pièces, relu dans
+    # l'historique (démarré après lui) ; il fournit au régulateur les
+    # chauffes des 8 h qui précèdent son démarrage.
+    learner = ThermalLearner(hass)
+    hass.data[DOMAIN]["thermal_learner"] = learner
+    await learner.async_start(regulator.started_at)
+    await regulator.async_evaluate()
+
     # Spec 015 : relevé du quota d'émission radio du dongle chaque minute,
     # écrit dans la base d'historique (démarré après elle).
     quota_monitor = QuotaMonitor(hass, client)
@@ -103,6 +113,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     quota_monitor = domain_data.pop("radio_quota", None) if domain_data else None
     if quota_monitor is not None:
         await quota_monitor.async_stop()
+
+    learner = domain_data.pop("thermal_learner", None) if domain_data else None
+    if learner is not None:
+        await learner.async_stop()
 
     history = domain_data.pop("history", None) if domain_data else None
     if history is not None:

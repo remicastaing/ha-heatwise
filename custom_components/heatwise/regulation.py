@@ -9,6 +9,8 @@ température extérieure, inertie de la pièce…) : voir
 - `RoomInputs` : tout ce qu'une politique peut lire. Une entrée future
   s'ajoute comme champ optionnel valant `None` par défaut.
 - `RegulationPolicy` : l'algorithme, `decide(inputs) -> Decision`.
+- `AnticipatedPolicy` (spec 016) : arrêt anticipé appris, qui compose
+  l'hystérésis (`specs/016-heatwise-arret-anticipe/contracts/`).
 - `decide(inputs, policy)` : applique d'abord les garde-fous sonde
   (principe I), puis seulement délègue à la politique, qui ne voit donc
   jamais une mesure absente, invalide ou périmée.
@@ -16,7 +18,7 @@ température extérieure, inertie de la pièce…) : voir
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Protocol
 
@@ -30,6 +32,9 @@ class SensorHealth(StrEnum):
     UNAVAILABLE = "unavailable"  # unavailable / unknown
     INVALID = "invalid"  # état non numérique
     STALE = "stale"  # plus d'1 h sans mesure (sensors.is_stale)
+    # Spec 016 US5 : muette mais tolérée (pièce à l'arrêt, température
+    # stable) ; jamais de chauffe, sans arrêt de sécurité.
+    SILENT = "silent"
 
 
 class Reason(StrEnum):
@@ -39,6 +44,10 @@ class Reason(StrEnum):
     NO_SENSOR = "no_sensor"
     SENSOR_UNAVAILABLE = "sensor_unavailable"
     SENSOR_STALE = "sensor_stale"
+    # Spec 016 : coupure avant la consigne, reprise retardée.
+    ANTICIPATED_STOP = "anticipated_stop"
+    MIN_OFF = "min_off"
+    SENSOR_SILENT = "sensor_silent"
 
 
 @dataclass(frozen=True)
@@ -59,6 +68,11 @@ class RoomInputs:
     measured: float | None
     sensor: SensorHealth
     previous: Decision = OFF
+    # Spec 016 (contracts/regulation-policy.md) : pic prévu si la pièce
+    # coupait maintenant, début de la chauffe en cours, dernière coupure.
+    predicted_peak: float | None = None
+    heating_since: datetime | None = None
+    off_since: datetime | None = None
 
 
 class RegulationPolicy(Protocol):
@@ -88,12 +102,53 @@ class HysteresisPolicy:
         return Decision(inputs.previous.heating, Reason.HYSTERESIS_HOLD)
 
 
+@dataclass(frozen=True)
+class AnticipatedPolicy:
+    """Arrêt anticipé (spec 016, research R5) : compose l'hystérésis et ne
+    peut que couper plus tôt ou retarder un démarrage, jamais chauffer
+    davantage (FR-009).
+
+    1. consigne atteinte → arrêt (garanti) ;
+    2. en chauffe depuis au moins `min_on` et pic prévu ≥ consigne →
+       arrêt anticipé ;
+    3. démarrage moins de `min_off` après la dernière coupure → attente ;
+    4. sinon, l'hystérésis.
+    """
+
+    min_on: timedelta
+    min_off: timedelta
+    margin: float = DEFAULT_MARGIN
+
+    def decide(self, inputs: RoomInputs) -> Decision:
+        classic = HysteresisPolicy(self.margin).decide(inputs)
+        if classic.reason == Reason.TARGET_REACHED:
+            return classic
+        if (
+            inputs.previous.heating
+            and classic.heating
+            and inputs.predicted_peak is not None
+            and round(inputs.predicted_peak, 1) >= round(inputs.target, 1)
+            and inputs.heating_since is not None
+            and inputs.now - inputs.heating_since >= self.min_on
+        ):
+            return Decision(False, Reason.ANTICIPATED_STOP)
+        if (
+            not inputs.previous.heating
+            and classic.heating
+            and inputs.off_since is not None
+            and inputs.now - inputs.off_since < self.min_off
+        ):
+            return Decision(False, Reason.MIN_OFF)
+        return classic
+
+
 _GUARDS: dict[SensorHealth, Reason] = {
     SensorHealth.NONE: Reason.NO_SENSOR,
     SensorHealth.MISSING: Reason.SENSOR_UNAVAILABLE,
     SensorHealth.UNAVAILABLE: Reason.SENSOR_UNAVAILABLE,
     SensorHealth.INVALID: Reason.SENSOR_UNAVAILABLE,
     SensorHealth.STALE: Reason.SENSOR_STALE,
+    SensorHealth.SILENT: Reason.SENSOR_SILENT,
 }
 
 

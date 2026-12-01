@@ -38,18 +38,39 @@ from . import regulation
 from . import schedule as schedule_module
 from . import schedules_store
 from . import sensors as sensors_module
+from . import thermal
 from .const import (
     DOMAIN,
+    LATENT_HISTORY,
+    MIN_OFF,
+    MIN_ON,
+    MISS_ABOVE,
+    MISS_BELOW,
+    MISSES_BEFORE_FALLBACK,
+    REGULATION_MODE_ANTICIPATED,
+    REGULATION_MODE_CLASSIC,
+    REGULATION_MODE_OBSERVE,
     EVENT_REGULATION_UPDATED,
     EVENT_SCHEDULE_UPDATED,
     MANUAL_SUSPENSION,
     REGULATION_RESEND,
     REGULATION_TICK,
+    SILENT_MAX,
+    SILENT_MIN_OBSERVED,
+    SILENT_TREND_MAX,
+    SILENT_TREND_WINDOW,
     SIGNAL_RADIATORS_CHANGED,
     TEMPORARY_TARGET_MAX,
     TEMPORARY_TARGET_MIN,
 )
-from .regulation import Decision, Reason, RegulationPolicy, RoomInputs, SensorHealth
+from .regulation import (
+    AnticipatedPolicy,
+    Decision,
+    Reason,
+    RegulationPolicy,
+    RoomInputs,
+    SensorHealth,
+)
 from .rfplayer_client import RFPlayerClient, RFPlayerUnreachable
 
 _LOGGER = logging.getLogger(__name__)
@@ -210,6 +231,26 @@ DEFAULT_STATUS: dict[str, Any] = {
 
 
 @dataclass
+class PendingPeak:
+    """Coupure dont on attend le pic, pour juger la prévision (research R6) :
+    `anticipated` compte les ratés, `check` (coupure classique d'une pièce
+    en repli ou en observation) mesure l'erreur de la prévision."""
+
+    cutoff: datetime
+    target: float
+    predicted: float
+    kind: str
+    peak: float | None = None
+    peak_at: datetime | None = None
+
+
+PEAK_DECLINE = 0.2
+PEAK_PLATEAU = timedelta(minutes=30)
+PEAK_WAIT = timedelta(minutes=180)
+CHECK_TOLERANCE = 0.5
+
+
+@dataclass
 class RoomRegulation:
     """État en mémoire de la régulation d'une pièce (data-model.md)."""
 
@@ -220,6 +261,34 @@ class RoomRegulation:
     last_sent: dict[str, datetime] = field(default_factory=dict)
     temporary_target: TemporaryTarget | None = None
     target_source: str | None = None
+    # Spec 016 (data-model.md) : mode, charge de la stéatite, prévisions.
+    requested_mode: str = REGULATION_MODE_CLASSIC
+    effective_mode: str = REGULATION_MODE_CLASSIC
+    fallback_reason: str | None = None
+    predicted_peak: float | None = None
+    charge: float | None = None
+    last_heating: bool | None = None
+    heating_since: datetime | None = None
+    off_since: datetime | None = None
+    transitions: list[tuple[int, bool]] = field(default_factory=list)
+    shadow_recorded: bool = False
+    misses: int = 0
+    pending_peak: PendingPeak | None = None
+    recorded_mode: tuple[str, str, str | None] | None = None
+    # Spec 016 US5 : mesures fraîches récentes, valeur tenue d'une sonde
+    # silencieuse.
+    readings: list[tuple[datetime, float]] = field(default_factory=list)
+    silent_value: float | None = None
+
+    def mode_dict(self) -> dict[str, Any]:
+        return {
+            "requested": self.requested_mode,
+            "effective": self.effective_mode,
+            "fallback_reason": self.fallback_reason,
+            "predicted_peak": (
+                None if self.predicted_peak is None else round(self.predicted_peak, 1)
+            ),
+        }
 
     def as_dict(self) -> dict[str, Any]:
         temporary = self.temporary_target.as_dict() if self.temporary_target else None
@@ -278,6 +347,10 @@ class Regulator:
         self._entity_rooms: dict[str, str] = {}
         # Spec 011 (FR-002) : dernier arrêt transmis aux radiateurs sans pièce.
         self._roomless_last_sent: dict[str, datetime] = {}
+        # Spec 016 : les chauffes antérieures viennent de l'historique
+        # (`thermal_learner.seed_transitions`), les suivantes d'ici.
+        self.started_at = dt_util.utcnow()
+        self._modes: dict[str, str] = {}
 
     # --- Cycle de vie ---
 
@@ -587,6 +660,14 @@ class Regulator:
 
     # --- Évaluation ---
 
+    def room_mode(self, room_id: str) -> dict[str, Any]:
+        """Mode demandé et effectif, raison du repli, pic prévu (spec 016)."""
+        state = self._rooms.get(room_id)
+        if state is None:
+            requested = self._modes.get(room_id, REGULATION_MODE_CLASSIC)
+            return RoomRegulation(requested_mode=requested).mode_dict()
+        return state.mode_dict()
+
     def room_status(self, room_id: str) -> dict[str, Any]:
         state = self._rooms.get(room_id)
         return state.as_dict() if state is not None else dict(DEFAULT_STATUS)
@@ -605,6 +686,7 @@ class Regulator:
         area_registry = ar.async_get(hass)
         all_radiators = await radiators_module.async_list_radiators(hass)
         all_schedules = await schedules_store.async_get_all(hass)
+        self._modes = await schedules_store.async_get_regulation_modes(hass)
 
         removed = await self._async_reconcile_locked(
             area_registry, all_radiators, all_schedules
@@ -659,6 +741,7 @@ class Regulator:
         known = {r["room_id"] for r in all_radiators if r["room_id"] is not None}
         known |= set(all_schedules["rooms"])
         known |= set(self._rooms)
+        known |= set(self._modes)
         missing = sorted(known - existing)
         if not missing:
             return []
@@ -760,6 +843,10 @@ class Regulator:
             return self._snapshot(state, room_radiators) != before
 
         health, measured = sensor_reading(self.hass, area.temperature_entity_id, now)
+        self._track_heating(state, room_radiators, now)
+        health, measured = self._silent_check(
+            state, area.temperature_entity_id, health, measured, settings, now
+        )
         inputs = RoomInputs(
             now=now,
             room_id=room_id,
@@ -768,7 +855,32 @@ class Regulator:
             sensor=health,
             previous=state.decision,
         )
-        decision = regulation.decide(inputs, self.policy)
+        policy = self._anticipation(room_id, state, inputs, health, now)
+        if state.predicted_peak is not None:
+            inputs = RoomInputs(
+                now=now,
+                room_id=room_id,
+                target=target.temperature,
+                measured=measured,
+                sensor=health,
+                previous=state.decision,
+                predicted_peak=state.predicted_peak,
+                heating_since=state.heating_since,
+                off_since=state.off_since,
+            )
+        elif state.effective_mode == REGULATION_MODE_ANTICIPATED:
+            inputs = RoomInputs(
+                now=now,
+                room_id=room_id,
+                target=target.temperature,
+                measured=measured,
+                sensor=health,
+                previous=state.decision,
+                heating_since=state.heating_since,
+                off_since=state.off_since,
+            )
+        decision = regulation.decide(inputs, policy)
+        self._after_decision(room_id, state, inputs, decision, now)
 
         if decision.reason == Reason.NO_SENSOR:
             # Pièce non régulée (FR-002 de la spec 008) : jamais de chauffe
@@ -813,7 +925,262 @@ class Regulator:
             state.reason = decision.reason.value
 
         room_radiators = await radiators_module.async_list_radiators(self.hass, room_id)
+        self._track_heating(state, room_radiators, now)
+        self._record_mode(room_id, state, now)
         return self._snapshot(state, room_radiators) != before
+
+    # --- Sonde silencieuse (spec 016 US5, research R11) ---
+
+    def silent_temperature(self, room_id: str) -> float | None:
+        """Valeur tenue d'une sonde silencieuse (pour l'historique)."""
+        state = self._rooms.get(room_id)
+        return state.silent_value if state is not None else None
+
+    def _silent_check(
+        self,
+        state: RoomRegulation,
+        entity_id: str | None,
+        health: SensorHealth,
+        measured: float | None,
+        settings: dict[str, Any],
+        now: datetime,
+    ) -> tuple[SensorHealth, float | None]:
+        """Garde les mesures fraîches ; tient pour silencieuse une sonde
+        muette d'une pièce à l'arrêt dont la température était stable."""
+        state.silent_value = None
+        if health == SensorHealth.OK and measured is not None:
+            state.readings.append((now, measured))
+            horizon = now - 2 * SILENT_TREND_WINDOW
+            while state.readings and state.readings[0][0] < horizon:
+                state.readings.pop(0)
+            return health, measured
+        if (
+            health != SensorHealth.STALE
+            or not settings.get("tolerate_silent_sensors", True)
+            or state.last_heating
+            or entity_id is None
+        ):
+            return health, measured
+        sensor_state = self.hass.states.get(entity_id)
+        if sensor_state is None:
+            return health, measured
+        last = sensor_state.last_reported
+        if now - last > SILENT_MAX:
+            return health, measured
+        try:
+            value = float(sensor_state.state)
+        except ValueError:
+            return health, measured
+        window = [v for t, v in state.readings if last - SILENT_TREND_WINDOW <= t <= last + REGULATION_TICK]
+        observed = [t for t, _ in state.readings if t <= last + REGULATION_TICK]
+        if not window or not observed or last - observed[0] < SILENT_MIN_OBSERVED:
+            return health, measured
+        values = [*window, value]
+        if max(values) - min(values) > SILENT_TREND_MAX + 1e-9:
+            return health, measured
+        state.silent_value = value
+        return SensorHealth.SILENT, value
+
+    # --- Arrêt anticipé (spec 016, contracts/regulation-policy.md) ---
+
+    def _track_heating(
+        self, state: RoomRegulation, room_radiators: list[dict[str, Any]], now: datetime
+    ) -> None:
+        """Mémorise les changements réels de chauffe de la pièce (charge de
+        la stéatite, durées minimales) ; garde 8 h de transitions."""
+        heating = any(r["heating"] for r in room_radiators)
+        if state.last_heating is None:
+            # Point de départ : il clôt la dernière chauffe de l'historique
+            # (tous les radiateurs sont arrêtés au démarrage, FR-021).
+            state.last_heating = heating
+            state.transitions.append((int(now.timestamp()), heating))
+            if heating:
+                state.heating_since = now
+            return
+        if heating == state.last_heating:
+            return
+        state.last_heating = heating
+        ts = int(now.timestamp())
+        state.transitions.append((ts, heating))
+        horizon = ts - int(LATENT_HISTORY.total_seconds())
+        while len(state.transitions) > 1 and state.transitions[1][0] < horizon:
+            state.transitions.pop(0)
+        if heating:
+            state.heating_since = now
+            state.shadow_recorded = False
+            if state.pending_peak is not None and state.pending_peak.peak is None:
+                state.pending_peak = None  # reprise avant le pic : non jugé
+        else:
+            state.off_since = now
+
+    def _latent(self, room_id: str, state: RoomRegulation, now: datetime, tau: int) -> float | None:
+        from .thermal_learner import get_thermal_learner
+
+        learner = get_thermal_learner(self.hass)
+        seed = learner.seed_transitions(room_id) if learner is not None else None
+        ts = int(now.timestamp())
+        history = int(LATENT_HISTORY.total_seconds())
+        if seed is None and ts - int(self.started_at.timestamp()) < history:
+            return None
+        transitions = sorted([*(seed or []), *state.transitions])
+        return thermal.latent(transitions, ts - history, ts, tau)
+
+    def _anticipation(
+        self,
+        room_id: str,
+        state: RoomRegulation,
+        inputs: RoomInputs,
+        health: SensorHealth,
+        now: datetime,
+    ) -> RegulationPolicy:
+        """Mode effectif, pic prévu et politique à appliquer. Toute erreur
+        replie sur l'hystérésis (FR-018) ; les garde-fous sonde passent
+        avant dans `regulation.decide`."""
+        requested = self._modes.get(room_id, REGULATION_MODE_CLASSIC)
+        state.requested_mode = requested
+        state.predicted_peak = None
+        state.charge = None
+        if requested == REGULATION_MODE_CLASSIC:
+            state.effective_mode, state.fallback_reason = REGULATION_MODE_CLASSIC, None
+            state.misses = 0
+            state.pending_peak = None
+            return self.policy
+        try:
+            from .thermal_learner import get_thermal_learner
+
+            self._follow_peak(state, inputs, health, now)
+            learner = get_thermal_learner(self.hass)
+            model = learner.model(room_id) if learner is not None else None
+            charge = None
+            if model is not None and model.tau_min is not None:
+                charge = self._latent(room_id, state, now, model.tau_min)
+            state.charge = charge
+            if health == SensorHealth.OK and state.last_heating:
+                state.predicted_peak = thermal.predicted_peak(model, inputs.measured, charge)
+            if model is None or not model.ready:
+                reason = "learning_not_ready"
+            elif charge is None:
+                reason = "latent_unknown"
+            elif state.misses >= MISSES_BEFORE_FALLBACK:
+                reason = "misses"
+            else:
+                reason = None
+        except Exception:  # noqa: BLE001 — repli sur l'hystérésis
+            _LOGGER.exception("Arrêt anticipé indisponible pour %s ; régulation classique", room_id)
+            state.predicted_peak = None
+            reason = "error"
+        if requested == REGULATION_MODE_OBSERVE:
+            state.effective_mode, state.fallback_reason = REGULATION_MODE_OBSERVE, None
+            return self.policy
+        if reason is None:
+            state.effective_mode, state.fallback_reason = REGULATION_MODE_ANTICIPATED, None
+            return AnticipatedPolicy(min_on=MIN_ON, min_off=MIN_OFF)
+        state.effective_mode, state.fallback_reason = REGULATION_MODE_CLASSIC, reason
+        return self.policy
+
+    def _follow_peak(
+        self, state: RoomRegulation, inputs: RoomInputs, health: SensorHealth, now: datetime
+    ) -> None:
+        """Suit le pic après une coupure jugée (research R6)."""
+        pending = state.pending_peak
+        if pending is None:
+            return
+        if health == SensorHealth.OK and inputs.measured is not None:
+            measured = inputs.measured
+            if pending.peak is None or measured > pending.peak:
+                pending.peak, pending.peak_at = measured, now
+            declined = measured <= pending.peak - PEAK_DECLINE
+        else:
+            declined = False  # sonde muette : seule la durée peut conclure
+        plateau = pending.peak_at is not None and now - pending.peak_at >= PEAK_PLATEAU
+        if not declined and not plateau and now - pending.cutoff < PEAK_WAIT:
+            return
+        if pending.peak is None:
+            state.pending_peak = None
+            return
+        state.pending_peak = None
+        if pending.kind == REGULATION_MODE_ANTICIPATED:
+            if (
+                pending.peak < pending.target - MISS_BELOW
+                or pending.peak > pending.target + MISS_ABOVE
+            ):
+                state.misses += 1
+            else:
+                state.misses = 0
+        elif abs(pending.peak - pending.predicted) <= CHECK_TOLERANCE:
+            state.misses = 0
+
+    def _after_decision(
+        self,
+        room_id: str,
+        state: RoomRegulation,
+        inputs: RoomInputs,
+        decision: Decision,
+        now: datetime,
+    ) -> None:
+        """Coupures anticipées réelles et simulées : enregistrement et suivi
+        du pic (FR-003, FR-016, FR-020)."""
+        if state.requested_mode == REGULATION_MODE_CLASSIC:
+            return
+        predicted = state.predicted_peak
+        heating_now = bool(state.last_heating)
+        if predicted is None or not heating_now:
+            return
+        if state.effective_mode == REGULATION_MODE_ANTICIPATED:
+            if decision.reason == Reason.ANTICIPATED_STOP:
+                self._record_forecast(room_id, now, "anticipated_cut", predicted, state)
+            if not decision.heating:
+                state.pending_peak = PendingPeak(
+                    now, inputs.target, predicted, REGULATION_MODE_ANTICIPATED
+                )
+            return
+        # Observation ou repli : la coupure anticipée est simulée.
+        if not state.shadow_recorded:
+            shadow = AnticipatedPolicy(min_on=MIN_ON, min_off=MIN_OFF).decide(
+                RoomInputs(
+                    now=now,
+                    room_id=room_id,
+                    target=inputs.target,
+                    measured=inputs.measured,
+                    sensor=inputs.sensor,
+                    previous=Decision(True, Reason.HYSTERESIS_HOLD),
+                    predicted_peak=predicted,
+                    heating_since=state.heating_since,
+                    off_since=state.off_since,
+                )
+            )
+            if shadow.reason == Reason.ANTICIPATED_STOP:
+                state.shadow_recorded = True
+                self._record_forecast(room_id, now, "shadow_cut", predicted, state)
+        if not decision.heating:
+            state.pending_peak = PendingPeak(now, inputs.target, predicted, "check")
+
+    def _record_forecast(
+        self, room_id: str, now: datetime, kind: str, predicted: float, state: RoomRegulation
+    ) -> None:
+        from .history_recorder import get_history_recorder
+
+        recorder = get_history_recorder(self.hass)
+        if recorder is None:
+            return
+        charge = state.charge if state.charge is not None else 0.0
+        self.hass.async_create_task(
+            recorder.async_record_forecast(room_id, int(now.timestamp()), kind, predicted, charge)
+        )
+
+    def _record_mode(self, room_id: str, state: RoomRegulation, now: datetime) -> None:
+        current = (state.requested_mode, state.effective_mode, state.fallback_reason)
+        if current == state.recorded_mode:
+            return
+        from .history_recorder import get_history_recorder
+
+        recorder = get_history_recorder(self.hass)
+        if recorder is None or recorder.store is None:
+            return
+        state.recorded_mode = current
+        self.hass.async_create_task(
+            recorder.async_record_regulation_mode(room_id, int(now.timestamp()), *current)
+        )
 
     async def _async_send(
         self,
@@ -899,6 +1266,10 @@ class Regulator:
             state.temporary_target,
             state.target_source,
             tuple(sorted((r["radiator_id"], r["heating"]) for r in room_radiators)),
+            state.requested_mode,
+            state.effective_mode,
+            state.fallback_reason,
+            None if state.predicted_peak is None else round(state.predicted_peak, 1),
         )
 
     @callback

@@ -34,9 +34,21 @@ export function regulationLabel(regulation, heating = false) {
     case "heating":
       return { kind: "heating", icon: "mdi:fire", text: "Chauffe" };
     case "idle":
-      return reason === "target_reached"
-        ? { kind: "ok", icon: "mdi:check-circle-outline", text: "Consigne atteinte" }
-        : { kind: "idle", icon: "mdi:thermostat-auto", text: "Régulée" };
+      if (reason === "target_reached") {
+        return { kind: "ok", icon: "mdi:check-circle-outline", text: "Consigne atteinte" };
+      }
+      // Spec 016 : coupure avant la consigne, reprise retardée.
+      if (reason === "anticipated_stop") {
+        return { kind: "ok", icon: "mdi:chart-bell-curve-cumulative", text: "Arrêt anticipé" };
+      }
+      // Spec 016 US5 : sonde muette tolérée, température stable.
+      if (reason === "sensor_silent") {
+        return { kind: "idle", icon: "mdi:thermometer-check", text: "Sonde silencieuse (température stable)" };
+      }
+      if (reason === "min_off") {
+        return { kind: "idle", icon: "mdi:timer-sand", text: "Attente après arrêt" };
+      }
+      return { kind: "idle", icon: "mdi:thermostat-auto", text: "Régulée" };
     case "safety_stop": {
       const why = {
         sensor_unavailable: "sonde indisponible",
@@ -77,4 +89,66 @@ export function temporaryTargetLabel(regulation) {
     return null;
   }
   return `Temporaire jusqu'à ${formatMoment(temporary.until)}`;
+}
+
+
+// Spec 016 : modes de régulation d'une pièce.
+export const REGULATION_MODES = [
+  { value: "classic", label: "Classique", hint: "Chauffe jusqu'à la consigne, comme avant." },
+  {
+    value: "observe",
+    label: "Observation",
+    hint: "Régulation classique ; Heatwise montre où il aurait coupé.",
+  },
+  {
+    value: "anticipated",
+    label: "Anticipé",
+    hint: "Coupe avant la consigne quand la chaleur stockée suffit.",
+  },
+];
+
+export function modeLabel(mode) {
+  const entry = REGULATION_MODES.find((m) => m.value === mode);
+  return entry ? entry.label : mode;
+}
+
+// Raison pour laquelle le mode anticipé demandé n'est pas appliqué.
+export function fallbackLabel(reason) {
+  return (
+    {
+      learning_not_ready: "apprentissage pas encore prêt",
+      latent_unknown: "chauffes récentes inconnues (redémarrage)",
+      misses: "deux pics hors de la bande de confort",
+      error: "erreur de calcul",
+    }[reason] || reason
+  );
+}
+
+// État de l'apprentissage d'une pièce (contracts/websocket-api.md).
+export function learningReasonLabel(reason) {
+  return (
+    {
+      not_enough_cycles: "pas assez de cycles exploitables",
+      inaccurate: "prévision encore trop imprécise",
+      history_unavailable: "historique indisponible",
+      radiators_changed: "radiateurs modifiés, apprentissage repris",
+      no_sensor: "pas de sonde",
+    }[reason] || reason
+  );
+}
+
+export function discardedLabel(reason) {
+  return (
+    {
+      manual: "chauffe manuelle",
+      safety: "arrêt de sécurité",
+      truncated: "reprise avant le pic",
+      gap: "sonde muette",
+      no_effect: "chauffe sans effet",
+      uncommanded_heat: "chaleur non commandée",
+      radio: "ordres radio incertains",
+      outlier: "cycle aberrant",
+      latent_unknown: "chauffes antérieures inconnues",
+    }[reason] || reason
+  );
 }

@@ -1,5 +1,5 @@
 import { LitElement, html, svg, css } from "./vendor/lit-core.min.js";
-import { regulationLabel } from "./heatwise-labels.js";
+import { modeLabel, regulationLabel } from "./heatwise-labels.js";
 
 // Spec 010 : graphique de l'historique d'une pièce (research R7). SVG
 // dessiné à la largeur réelle du conteneur (lisible sur téléphone,
@@ -18,6 +18,9 @@ const COMPACT_HEIGHT = 190;
 
 // Spec 013 : affichage de la courbe extérieure, mémorisé par navigateur.
 const OUTDOOR_KEY = "heatwise.history.showOutdoor";
+
+// Spec 016 : couleur des repères de coupure prévue (claire et sombre).
+const FORECAST_COLOR = "var(--hw-forecast, #8e5bd8)";
 
 export function loadShowOutdoor() {
   try {
@@ -531,12 +534,38 @@ class HeatwiseHistory extends LitElement {
         ${hum.dots.map(([cx, cy]) => svg`<circle cx=${cx} cy=${cy} r="2" fill="var(--hw-humidity)"></circle>`)}
         ${temp.paths.map((d) => svg`<path d=${d} fill="none" stroke="var(--hw-temperature)" stroke-width="2"></path>`)}
         ${temp.dots.map(([cx, cy]) => svg`<circle cx=${cx} cy=${cy} r="2.5" fill="var(--hw-temperature)"></circle>`)}
+        ${this._forecasts(g).map(
+          (f) => svg`
+            <line x1=${f.x} x2=${f.x} y1=${MARGIN.top} y2=${bottom} stroke=${FORECAST_COLOR}
+              stroke-width="1.2" stroke-dasharray=${f.kind === "shadow_cut" ? "3 3" : "none"} opacity="0.8"></line>
+            <circle cx=${f.x} cy=${g.yTemp(f.predicted_peak)} r="3.5" fill=${f.kind === "shadow_cut" ? "none" : FORECAST_COLOR}
+              stroke=${FORECAST_COLOR} stroke-width="1.5"></circle>`
+        )}
         ${hover !== null
           ? svg`<line class="cursor" x1=${g.xIndex(hover)} x2=${g.xIndex(hover)} y1=${MARGIN.top} y2=${bottom}></line>`
           : ""}
       </svg>
       ${hover !== null ? this._renderTooltip(g, segments, hover) : ""}
     `;
+  }
+
+  // Spec 016 : coupures anticipées (trait plein) et simulées (pointillés),
+  // avec le pic prévu.
+  _forecasts(g) {
+    return (this._data.forecasts || [])
+      .map((f) => ({ ...f, ms: Date.parse(f.at) }))
+      .filter((f) => f.ms >= g.startMs && f.ms <= g.endMs)
+      .map((f) => ({ ...f, x: g.xMs(f.ms) }));
+  }
+
+  _modeAt(ms) {
+    let current = null;
+    for (const change of this._data.modes || []) {
+      if (Date.parse(change.at) <= ms) {
+        current = change;
+      }
+    }
+    return current;
   }
 
   _renderTooltip(g, segments, index) {
@@ -558,7 +587,24 @@ class HeatwiseHistory extends LitElement {
           : ""}
         ${state ? html`Consigne : ${formatNumber(state.target, 1)} °C<br />` : ""}
         ${label ? html`${state.heating && state.status !== "heating" ? "Chauffe — " : ""}${label.text}` : ""}
+        ${this._renderForecastTip(g, ms)}
       </div>
+    `;
+  }
+
+  _renderForecastTip(g, ms) {
+    const mode = this._modeAt(ms + g.bucketMs / 2);
+    const forecasts = this._forecasts(g).filter((f) => f.ms >= ms && f.ms < ms + g.bucketMs);
+    return html`
+      ${mode && mode.requested !== "classic"
+        ? html`<br />Mode : ${modeLabel(mode.effective)}${mode.effective !== mode.requested
+            ? ` (${modeLabel(mode.requested)} demandé)`
+            : ""}`
+        : ""}
+      ${forecasts.map(
+        (f) => html`<br />${f.kind === "shadow_cut" ? "Coupure simulée" : "Arrêt anticipé"} —
+          pic prévu ${formatNumber(f.predicted_peak, 1)} °C`
+      )}
     `;
   }
 
@@ -577,6 +623,10 @@ class HeatwiseHistory extends LitElement {
         ${Object.values(BANDS).map(
           (band) => html`<span><i class="swatch-band" style="background: ${band.color}"></i>${band.label}</span>`
         )}
+        ${(this._data && this._data.forecasts && this._data.forecasts.length)
+          ? html`<span><i class="swatch-line" style="border-color: ${FORECAST_COLOR}"></i>Arrêt anticipé</span>
+              <span><i class="swatch-line" style="border-color: ${FORECAST_COLOR}; border-top-style: dashed"></i>Coupure simulée</span>`
+          : ""}
       </div>
     `;
   }

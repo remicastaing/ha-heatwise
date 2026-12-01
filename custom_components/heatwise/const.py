@@ -59,6 +59,40 @@ REGULATION_RESEND = timedelta(minutes=20)
 # (FR-015, research R6).
 MANUAL_SUSPENSION = timedelta(hours=1)
 
+# --- Arrêt anticipé appris (spec 016) ---
+# Modes de régulation d'une pièce (research R7) ; absent = classique.
+REGULATION_MODE_CLASSIC = "classic"
+REGULATION_MODE_OBSERVE = "observe"
+REGULATION_MODE_ANTICIPATED = "anticipated"
+REGULATION_MODES = (
+    REGULATION_MODE_CLASSIC,
+    REGULATION_MODE_OBSERVE,
+    REGULATION_MODE_ANTICIPATED,
+)
+# Durées minimales de marche et d'arrêt en mode anticipé (research R5) :
+# très au-dessus du délai de ~1 min 30 entre deux trames d'un récepteur.
+MIN_ON = timedelta(minutes=10)
+MIN_OFF = timedelta(minutes=15)
+# Historique de chauffe nécessaire pour connaître la charge de la
+# stéatite (4 × la plus grande constante de la grille, research R2).
+LATENT_HISTORY = timedelta(hours=8)
+# Recalcul périodique de l'apprentissage : un cycle clos est pris en compte
+# au plus 15 min après son pic (research R4).
+LEARNING_REFRESH = timedelta(minutes=15)
+# Bande élargie hors de laquelle un pic compte comme un raté (research R6).
+MISS_BELOW = 0.3
+MISS_ABOVE = 0.8
+MISSES_BEFORE_FALLBACK = 2
+# Sonde silencieuse (US5, research R11) : silence toléré au plus 12 h, si
+# la température a varié d'au plus 0,2 °C dans l'heure précédant la
+# dernière mesure, observée au moins 45 min.
+SILENT_MAX = timedelta(hours=12)
+SILENT_TREND_WINDOW = timedelta(minutes=60)
+SILENT_TREND_MAX = 0.2
+SILENT_MIN_OBSERVED = timedelta(minutes=45)
+# Événement émis après un recalcul de l'apprentissage, `{"room_ids": [...]}`.
+EVENT_THERMAL_LEARNING_UPDATED = "heatwise_thermal_learning_updated"
+
 # --- Historique des mesures (spec 010) ---
 # Fréquence d'enregistrement, en minutes (FR-009).
 HISTORY_INTERVAL_DEFAULT = 10

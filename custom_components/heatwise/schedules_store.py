@@ -23,6 +23,8 @@ from .const import (
     HISTORY_INTERVAL_DEFAULT,
     HISTORY_INTERVAL_MAX,
     HISTORY_INTERVAL_MIN,
+    REGULATION_MODE_CLASSIC,
+    REGULATION_MODES,
 )
 
 STORAGE_VERSION = 1
@@ -42,6 +44,8 @@ def _default_settings() -> dict[str, Any]:
         "history_interval": HISTORY_INTERVAL_DEFAULT,
         # Spec 013 : source de température extérieure (enregistrement seul).
         "outdoor_entity_id": None,
+        # Spec 016 (US5) : sonde muette tolérée à température stable.
+        "tolerate_silent_sensors": True,
     }
 
 
@@ -60,6 +64,10 @@ def validate_history_interval(value: Any) -> None:
             "La fréquence doit être un nombre entier de minutes entre "
             f"{HISTORY_INTERVAL_MIN} et {HISTORY_INTERVAL_MAX}."
         )
+
+
+class InvalidSettingError(ValueError):
+    """Valeur de paramètre général invalide (spec 016 : booléen attendu)."""
 
 
 class InvalidOutdoorSourceError(ValueError):
@@ -86,6 +94,8 @@ async def _async_load(hass: HomeAssistant) -> dict[str, Any]:
     for key, value in _default_settings().items():
         settings.setdefault(key, value)
     data.setdefault("rooms", {})
+    # Spec 016 (research R7) : clé facultative, absente = tout classique.
+    data.setdefault("regulation_modes", {})
     return data
 
 
@@ -172,11 +182,16 @@ async def async_remove_rooms(hass: HomeAssistant, room_ids: list[str]) -> list[s
     async with _lock(hass):
         data = await _async_load(hass)
         removed = [room_id for room_id in room_ids if room_id in data["rooms"]]
-        if not removed:
+        modes = [room_id for room_id in room_ids if room_id in data["regulation_modes"]]
+        if not removed and not modes:
             return []
         for room_id in removed:
             del data["rooms"][room_id]
+        for room_id in modes:
+            del data["regulation_modes"][room_id]
         await _store(hass).async_save(data)
+        if not removed:
+            return []
 
     hass.bus.async_fire(EVENT_SCHEDULE_UPDATED, {"room_ids": removed})
     return removed
@@ -192,6 +207,10 @@ async def async_update_settings(hass: HomeAssistant, **changes: Any) -> dict[str
         schedule_module.validate_temperature(changes["default_temperature"])
     if "history_interval" in changes and changes["history_interval"] is not None:
         validate_history_interval(changes["history_interval"])
+    if changes.get("tolerate_silent_sensors") is not None and not isinstance(
+        changes["tolerate_silent_sensors"], bool
+    ):
+        raise InvalidSettingError("tolerate_silent_sensors doit valoir vrai ou faux.")
     # Spec 013 : `""` efface la source (stockée `None`), contrairement aux
     # autres champs où `None` signifie « non modifié ».
     clear_outdoor = changes.get("outdoor_entity_id") == ""
@@ -212,3 +231,34 @@ async def async_update_settings(hass: HomeAssistant, **changes: Any) -> dict[str
 
     hass.bus.async_fire(EVENT_SCHEDULE_UPDATED, {"room_ids": None})
     return settings
+
+
+# --- Mode de régulation par pièce (spec 016, research R7) ---
+
+
+class InvalidRegulationModeError(ValueError):
+    """Mode de régulation inconnu."""
+
+
+async def async_get_regulation_modes(hass: HomeAssistant) -> dict[str, str]:
+    """Modes non classiques, par pièce."""
+    data = await _async_load(hass)
+    return dict(data["regulation_modes"])
+
+
+async def async_get_regulation_mode(hass: HomeAssistant, room_id: str) -> str:
+    data = await _async_load(hass)
+    return data["regulation_modes"].get(room_id, REGULATION_MODE_CLASSIC)
+
+
+async def async_set_regulation_mode(hass: HomeAssistant, room_id: str, mode: str) -> None:
+    """Enregistre le mode d'une pièce ; `classic` retire l'entrée."""
+    if mode not in REGULATION_MODES:
+        raise InvalidRegulationModeError(mode)
+    async with _lock(hass):
+        data = await _async_load(hass)
+        if mode == REGULATION_MODE_CLASSIC:
+            data["regulation_modes"].pop(room_id, None)
+        else:
+            data["regulation_modes"][room_id] = mode
+        await _store(hass).async_save(data)

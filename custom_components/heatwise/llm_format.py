@@ -147,6 +147,8 @@ def _sensor(room: dict[str, Any]) -> tuple[str, float | None]:
     temperature = _rounded(current, 1)
     if temperature is None:
         return "invalid", None
+    if room.get("sensor_silent"):
+        return "silent", temperature  # spec 016 US5 : muette, température stable
     return ("stale" if room["sensor_stale"] else "ok"), temperature
 
 
@@ -187,6 +189,23 @@ def room_detail(
         "suspended_until": local_minute(regulation.get("suspended_until"), tz),
         "battery_pct": _rounded(battery, 0),
         "radiators": [{"name": r["name"], "heating": bool(r["heating"])} for r in radiators],
+        # Spec 016 : mode demandé et effectif ; pic prévu si la pièce
+        # coupait maintenant (raison `anticipated_stop` d'une coupure
+        # avant la consigne).
+        "regulation_mode": _regulation_mode(room.get("regulation_mode")),
+    }
+
+
+def _regulation_mode(mode: dict[str, Any] | None) -> dict[str, Any] | None:
+    if mode is None:
+        return None
+    learning = mode.get("learning") or {}
+    return {
+        "requested": mode.get("requested"),
+        "effective": mode.get("effective"),
+        "fallback_reason": mode.get("fallback_reason"),
+        "predicted_peak_c": mode.get("predicted_peak"),
+        "learning": learning.get("status"),
     }
 
 

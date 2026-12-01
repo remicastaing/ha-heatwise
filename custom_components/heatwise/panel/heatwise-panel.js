@@ -3,7 +3,16 @@ import "./heatwise-schedule.js";
 import "./heatwise-history.js";
 import "./heatwise-house-history.js";
 import "./heatwise-radio-quota.js";
-import { formatMoment, regulationLabel, temporaryTargetLabel } from "./heatwise-labels.js";
+import {
+  REGULATION_MODES,
+  discardedLabel,
+  fallbackLabel,
+  formatMoment,
+  learningReasonLabel,
+  modeLabel,
+  regulationLabel,
+  temporaryTargetLabel,
+} from "./heatwise-labels.js";
 
 // Spec 012 : durées proposées pour une consigne temporaire (minutes).
 const TEMPORARY_DURATIONS = [30, 60, 120, 180, 360, 720, 1440];
@@ -154,6 +163,8 @@ class HeatwisePanel extends LitElement {
     _settingsDialog: { state: true },
     _radiatorDeletion: { state: true },
     _renameDraft: { state: true },
+    _modeBusy: { state: true },
+    _modeError: { state: true },
     _roomDeletion: { state: true },
     _orphanRadiators: { state: true },
     _scheduleRoom: { state: true },
@@ -580,6 +591,97 @@ class HeatwisePanel extends LitElement {
 
     .room-row .current-temperature {
       font-size: 18px;
+    }
+
+    /* Spec 016 : mode de régulation et apprentissage. */
+    .mode-picker {
+      display: inline-flex;
+      border: 1px solid var(--hw-border);
+      border-radius: 999px;
+      overflow: hidden;
+      align-self: flex-start;
+    }
+
+    .mode-option {
+      border: none;
+      background: transparent;
+      color: var(--hw-text-secondary);
+      padding: 6px 14px;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .mode-option + .mode-option {
+      border-left: 1px solid var(--hw-border);
+    }
+
+    .mode-option.selected {
+      background: var(--primary-color, #03a9f4);
+      color: var(--text-primary-color, #fff);
+    }
+
+    .mode-option:disabled {
+      cursor: default;
+      opacity: 0.6;
+    }
+
+    .mode-hint {
+      margin: 0;
+    }
+
+    .dialog .checkbox-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 500;
+    }
+
+    .dialog .checkbox-row input {
+      width: auto;
+      margin: 0;
+      flex: none;
+    }
+
+    .mode-fallback {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      --mdc-icon-size: 16px;
+    }
+
+    .learning {
+      border: 1px solid var(--hw-border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .learning.ready {
+      border-color: rgba(67, 160, 71, 0.4);
+    }
+
+    .learning-title {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 600;
+      --mdc-icon-size: 18px;
+    }
+
+    .learning-facts {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 14px;
+      color: var(--hw-text-secondary);
+      font-size: 13px;
+    }
+
+    .mode-chip {
+      font-weight: 500;
     }
 
     /* Spec 011 (FR-018a) : puce d'état de régulation. */
@@ -1249,6 +1351,7 @@ class HeatwisePanel extends LitElement {
       vacation_mode: false,
       history_interval: 10,
       outdoor_entity_id: null,
+      tolerate_silent_sensors: true,
     };
     this._outdoorSources = [];
     this._minuteTimer = null;
@@ -1395,6 +1498,7 @@ class HeatwisePanel extends LitElement {
       defaultTemperature: String(this._generalSettings.default_temperature),
       historyInterval: String(this._generalSettings.history_interval ?? 10),
       outdoorEntityId: this._generalSettings.outdoor_entity_id || "",
+      tolerateSilent: this._generalSettings.tolerate_silent_sensors !== false,
       error: null,
     };
   }
@@ -1475,6 +1579,7 @@ class HeatwisePanel extends LitElement {
         default_temperature: value,
         history_interval: interval,
         outdoor_entity_id: this._generalSettingsDialog.outdoorEntityId,
+        tolerate_silent_sensors: this._generalSettingsDialog.tolerateSilent,
       });
       this._generalSettings = response.settings;
       this._generalSettingsDialog = null;
@@ -1525,6 +1630,8 @@ class HeatwisePanel extends LitElement {
         "heatwise_schedule_updated",
         "area_registry_updated",
         "heatwise_regulation_updated",
+        // Spec 016 : apprentissage recalculé.
+        "heatwise_thermal_learning_updated",
       ]) {
         this.hass.connection
           .subscribeEvents(() => this._onRoomsChanged(eventType), eventType)
@@ -2871,7 +2978,7 @@ class HeatwisePanel extends LitElement {
   }
 
   _renderGeneralSettingsDialog() {
-    const { defaultTemperature, historyInterval, outdoorEntityId, error } =
+    const { defaultTemperature, historyInterval, outdoorEntityId, tolerateSilent, error } =
       this._generalSettingsDialog;
     const sources = this._outdoorSources;
     const missing = outdoorEntityId && !sources.some((s) => s.entity_id === outdoorEntityId);
@@ -2943,6 +3050,25 @@ class HeatwisePanel extends LitElement {
             <p class="hint">
               Enregistrée dans l'historique uniquement ; sans effet sur la régulation.
             </p>
+            <label class="checkbox-row">
+              <input
+                type="checkbox"
+                .checked=${tolerateSilent}
+                @change=${(event) => {
+                  this._generalSettingsDialog = {
+                    ...this._generalSettingsDialog,
+                    tolerateSilent: event.target.checked,
+                  };
+                }}
+              />
+              Tolérer les sondes silencieuses
+            </label>
+            <p class="hint">
+              Une sonde qui se tait plus d'1 h alors que la pièce ne chauffe pas et que sa
+              température était stable garde sa dernière valeur (12 h au plus), sans arrêt de
+              sécurité. Elle ne déclenche jamais de chauffe ; pendant une chauffe, un silence
+              reste un arrêt de sécurité.
+            </p>
             <button class="button-secondary" @click=${this._downloadHistoryDatabase}>
               Télécharger la base d'historique
             </button>
@@ -2997,6 +3123,8 @@ class HeatwisePanel extends LitElement {
 
           ${this._renderSensorSection(room)}
 
+          ${this._renderModeSection(room)}
+
           <div class="section-header">
             <h3 class="section-title">Radiateurs</h3>
             <button
@@ -3030,6 +3158,101 @@ class HeatwisePanel extends LitElement {
         </div>
       </div>
     `;
+  }
+
+  // Spec 016 : mode de régulation de la pièce et état de l'apprentissage.
+  _renderModeSection(room) {
+    const mode = room.regulation_mode;
+    if (!mode) {
+      return "";
+    }
+    const learning = mode.learning;
+    const fallback =
+      mode.requested === "anticipated" && mode.effective !== "anticipated"
+        ? html`<p class="hint mode-hint mode-fallback">
+            <ha-icon icon="mdi:information-outline"></ha-icon>
+            Appliqué : ${modeLabel(mode.effective)} — ${fallbackLabel(mode.fallback_reason)}.
+          </p>`
+        : "";
+    return html`
+      <div class="section-header">
+        <h3 class="section-title">Régulation</h3>
+      </div>
+      <div class="mode-picker" role="radiogroup" aria-label="Mode de régulation">
+        ${REGULATION_MODES.map(
+          (entry) => html`
+            <button
+              class="mode-option ${mode.requested === entry.value ? "selected" : ""}"
+              role="radio"
+              aria-checked=${mode.requested === entry.value ? "true" : "false"}
+              title=${entry.hint}
+              ?disabled=${this._modeBusy || !room.has_sensor}
+              @click=${() => this._setRegulationMode(room, entry.value)}
+            >
+              ${entry.label}
+            </button>
+          `
+        )}
+      </div>
+      <p class="hint mode-hint">
+        ${(REGULATION_MODES.find((m) => m.value === mode.requested) || {}).hint || ""}
+      </p>
+      ${fallback}
+      ${mode.predicted_peak != null
+        ? html`<p class="hint mode-hint">
+            Pic prévu si le radiateur coupait maintenant : <strong>${mode.predicted_peak.toFixed(1)}°</strong>
+          </p>`
+        : ""}
+      ${this._modeError ? html`<p class="dialog-error">${this._modeError}</p>` : ""}
+      ${room.has_sensor ? this._renderLearning(learning) : html`<p class="hint">Une sonde est nécessaire.</p>`}
+    `;
+  }
+
+  _renderLearning(learning) {
+    if (!learning) {
+      return html`<p class="hint">Apprentissage : en attente du premier calcul.</p>`;
+    }
+    const discarded = Object.entries(learning.discarded || {})
+      .filter(([, count]) => count > 0)
+      .map(([reason, count]) => `${count} ${discardedLabel(reason)}`)
+      .join(", ");
+    const ready = learning.status === "ready";
+    return html`
+      <div class="learning ${ready ? "ready" : ""}">
+        <div class="learning-title">
+          <ha-icon icon=${ready ? "mdi:school-outline" : "mdi:progress-clock"}></ha-icon>
+          Apprentissage ${ready ? "prêt" : `en cours — ${learningReasonLabel(learning.reason)}`}
+        </div>
+        <div class="learning-facts">
+          <span>${learning.cycles_used} cycle${learning.cycles_used > 1 ? "s" : ""} retenu${learning.cycles_used > 1 ? "s" : ""} sur 14 jours</span>
+          ${learning.mae != null
+            ? html`<span>erreur moyenne du pic : ${learning.mae.toFixed(2)} °C</span>`
+            : ""}
+          ${discarded ? html`<span>écartés : ${discarded}</span>` : ""}
+          ${learning.updated_at ? html`<span>calculé ${formatMoment(learning.updated_at)}</span>` : ""}
+        </div>
+      </div>
+    `;
+  }
+
+  async _setRegulationMode(room, mode) {
+    if (room.regulation_mode && room.regulation_mode.requested === mode) {
+      return;
+    }
+    this._modeBusy = true;
+    this._modeError = null;
+    try {
+      await this.hass.connection.sendMessagePromise({
+        type: "heatwise/set_room_regulation_mode",
+        room_id: room.room_id,
+        mode,
+      });
+      await this._loadRooms();
+    } catch (err) {
+      this._modeError = (err && err.message) || "Changement de mode impossible.";
+    } finally {
+      this._modeBusy = false;
+    }
   }
 
   // Section « Pièce » des paramètres : renommage (spec 009, US1). Tant
@@ -4250,6 +4473,7 @@ class HeatwisePanel extends LitElement {
         </div>
         ${this._renderSecondaryMeasures(room)}
         ${this._renderRegulation(room)}
+        ${this._renderModeChip(room)}
         ${this._renderTemporaryTarget(room)}
       </div>
     `;
@@ -4266,6 +4490,25 @@ class HeatwisePanel extends LitElement {
     return html`
       <span class="regulation-chip ${label.kind}" title=${label.text}>
         <ha-icon icon=${label.icon}></ha-icon>${label.text}
+      </span>
+    `;
+  }
+
+  // Spec 016 : mode non classique rappelé sous l'état, avec le pic prévu
+  // pendant la chauffe.
+  _renderModeChip(room) {
+    const mode = room.regulation_mode;
+    if (!mode || mode.requested === "classic") {
+      return "";
+    }
+    const applied = mode.effective === mode.requested;
+    const peak = mode.predicted_peak != null ? ` · pic prévu ${mode.predicted_peak.toFixed(1)}°` : "";
+    const text = applied
+      ? `${modeLabel(mode.requested)}${peak}`
+      : `${modeLabel(mode.requested)} demandé — ${fallbackLabel(mode.fallback_reason)}`;
+    return html`
+      <span class="regulation-chip mode-chip" title=${text}>
+        <ha-icon icon=${applied ? "mdi:chart-bell-curve-cumulative" : "mdi:school-outline"}></ha-icon>${text}
       </span>
     `;
   }

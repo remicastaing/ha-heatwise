@@ -52,6 +52,7 @@ def _assemble_room(
     heating: bool = False,
     target_temperature: float | None = None,
     regulation: dict[str, Any] | None = None,
+    regulation_mode: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     # Home Assistant expose nativement un capteur de température par Area
     # (`AreaEntry.temperature_entity_id`) — pas besoin de le rechercher
@@ -59,6 +60,9 @@ def _assemble_room(
     # l'implémentation T015).
     entity_id = area.temperature_entity_id
     has_sensor = entity_id is not None
+    sensor_silent = bool(
+        regulation and regulation.get("reason") == "sensor_silent"
+    )
 
     state = hass.states.get(entity_id) if has_sensor else None
     current_temperature: str | float | None = None
@@ -90,7 +94,11 @@ def _assemble_room(
         "temperature_last_reported": (
             state.last_reported.isoformat() if state is not None else None
         ),
-        "sensor_stale": sensors_module.is_stale(state, dt_util.utcnow()),
+        # Spec 016 US5 : sonde muette tolérée (pièce à l'arrêt, température
+        # stable) : ni périmée ni en arrêt de sécurité.
+        "sensor_stale": sensors_module.is_stale(state, dt_util.utcnow())
+        and not sensor_silent,
+        "sensor_silent": sensor_silent,
         "sensor_missing": has_sensor and state is None,
         "has_radiator": has_radiator,
         # Spec 011 : au moins un radiateur de la pièce en chauffe (ordre
@@ -104,6 +112,9 @@ def _assemble_room(
         # Spec 008 : état de la régulation automatique (statut, raison,
         # fin de suspension manuelle) ; `None` sans radiateur.
         "regulation": regulation,
+        # Spec 016 : mode demandé et effectif, pic prévu, état de
+        # l'apprentissage ; `None` sans radiateur.
+        "regulation_mode": regulation_mode,
     }
 
 
@@ -145,6 +156,34 @@ async def _async_assemble_areas(
         status["target_source"] = _effective(area_id).source
         return status
 
+    from .thermal_learner import get_thermal_learner
+
+    learner = get_thermal_learner(hass)
+    modes = await schedules_store.async_get_regulation_modes(hass)
+
+    def _regulation_mode(area: ar.AreaEntry) -> dict[str, Any] | None:
+        if area.id not in room_ids_with_radiator:
+            return None
+        if regulator is not None:
+            mode = regulator.room_mode(area.id)
+        else:
+            requested = modes.get(area.id, "classic")
+            mode = {
+                "requested": requested,
+                "effective": "classic",
+                "fallback_reason": None,
+                "predicted_peak": None,
+            }
+        model = learner.model(area.id) if learner is not None else None
+        if area.temperature_entity_id is None or model is None:
+            mode["learning"] = None
+        else:
+            mode["learning"] = {
+                **model.as_dict(),
+                "updated_at": dt_util.utc_from_timestamp(model.updated_at).isoformat(),
+            }
+        return mode
+
     return [
         _assemble_room(
             hass,
@@ -153,6 +192,7 @@ async def _async_assemble_areas(
             heating=area.id in room_ids_heating,
             target_temperature=_target_temperature(area.id),
             regulation=_regulation(area.id),
+            regulation_mode=_regulation_mode(area),
         )
         for area in areas
     ]

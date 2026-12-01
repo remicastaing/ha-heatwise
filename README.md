@@ -220,6 +220,44 @@ dongle ci-dessus) :
    humidité, consigne, états de régulation et extérieur), sur une période
    commune (24 h, 7 jours, 30 jours) ; la courbe extérieure se masque pour
    tous les graphiques depuis la légende.
+12. **Arrêt anticipé** (radiateurs à accumulation) : un radiateur à
+   stéatite continue de chauffer la pièce après sa coupure, et la règle
+   classique (arrêt à la consigne) fait dépasser la consigne de près de
+   2 °C. Dans les paramètres de la pièce, section « Régulation », choisir :
+   - **Classique** (par défaut) : chauffe sous consigne − 0,3 °C, arrêt à
+     la consigne ;
+   - **Observation** : régulation classique ; Heatwise calcule où il
+     aurait coupé, et l'historique le montre (repère en pointillés, pic
+     prévu) ;
+   - **Anticipé** : coupe dès que le pic prévu après la coupure atteint la
+     consigne, au plus tôt 10 min après le début de la chauffe ; la chauffe
+     ne reprend pas moins de 15 min après une coupure. L'arrêt à la
+     consigne reste garanti et les sécurités sont inchangées.
+
+   Heatwise apprend seul, pour chaque pièce équipée d'une sonde et d'un
+   radiateur, combien la pièce monte encore après une coupure selon la
+   chaleur stockée dans la stéatite, à partir des cycles de chauffe des
+   14 derniers jours de l'historique (recalcul toutes les 15 min). Sont
+   écartés les cycles douteux : chauffe manuelle, coupure de sécurité,
+   sonde muette, reprise avant le pic, chauffe sans effet, chaleur non
+   commandée (appoint), ordres radio jetés par le dongle. L'apprentissage
+   est « prêt » à partir de 3 cycles exploitables et d'une erreur moyenne
+   de prévision du pic d'au plus 0,5 °C ; il repart de zéro si les
+   radiateurs de la pièce changent. Tant qu'il n'est pas prêt, après un
+   redémarrage sans historique récent, ou après deux pics hors de la
+   bande de confort, une pièce en mode anticipé est régulée comme en
+   classique, et le panneau l'indique avec la raison.
+13. **Sondes silencieuses** : certaines sondes (Sonoff SNZB-02D) ne
+   rapportent la température qu'à chaque variation d'environ 0,2 °C et se
+   taisent quand elle est stable. Avec l'option « Tolérer les sondes
+   silencieuses » des paramètres Heatwise (activée par défaut), une sonde
+   muette depuis plus d'1 h (et moins de 12 h) d'une pièce **qui ne chauffe
+   pas**, dont la température a varié d'au plus 0,2 °C dans l'heure
+   précédant sa dernière mesure, garde sa dernière valeur : la pièce
+   affiche « Sonde silencieuse » au lieu d'un arrêt de sécurité, et
+   l'historique n'a pas de trou. Une valeur silencieuse ne déclenche
+   jamais de chauffe (une baisse de température produit une nouvelle
+   mesure) ; pendant une chauffe, un silence reste un arrêt de sécurité.
 
 ## Assistant IA (MCP)
 

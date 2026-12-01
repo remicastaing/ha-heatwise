@@ -198,6 +198,7 @@ class HistoryRecorder:
         points: list[tuple[str, str, MeasurementPoint]] = []
         now = dt_util.utc_from_timestamp(ts)
         areas = {area.id: area for area in ar.async_get(self.hass).async_list_areas()}
+        regulator = get_regulator(self.hass)
         for room_id in [r for r in self._samplers if r not in areas]:
             del self._samplers[room_id]
         for room_id, area in areas.items():
@@ -209,8 +210,12 @@ class HistoryRecorder:
                 sampler = None
             if sampler is None:
                 sampler = self._samplers[room_id] = Sampler(ts)
+            temperature = self._read(area.temperature_entity_id, now)
+            if temperature is None and regulator is not None:
+                # Spec 016 US5 : sonde silencieuse, valeur tenue.
+                temperature = regulator.silent_temperature(room_id)
             sampler.add(
-                self._read(area.temperature_entity_id, now),
+                temperature,
                 self._read(area.humidity_entity_id, now),
                 has_sensor=(
                     area.temperature_entity_id is not None
@@ -372,6 +377,47 @@ class HistoryRecorder:
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("Écriture de l'historique de régulation impossible")
 
+    # --- Arrêt anticipé (spec 016, research R8) ---
+
+    async def _async_write_room(self, room_id: str, ts: int, write) -> None:
+        """Écrit une ligne propre à la série active d'une pièce ; une panne
+        est journalisée, jamais propagée à la régulation."""
+        store = self._store
+        area = ar.async_get(self.hass).async_get_area(room_id)
+        if store is None or area is None:
+            return
+        created = _created(area)
+
+        def _write() -> None:
+            write(store, store.active_series(room_id, created, ts))
+
+        try:
+            await self.hass.async_add_executor_job(_write)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Écriture de l'historique d'arrêt anticipé impossible")
+
+    async def async_record_regulation_mode(
+        self, room_id: str, ts: int, requested: str, effective: str, reason: str | None
+    ) -> None:
+        await self._async_write_room(
+            room_id,
+            ts,
+            lambda store, series: store.write_regulation_mode(
+                series, ts, requested, effective, reason
+            ),
+        )
+
+    async def async_record_forecast(
+        self, room_id: str, ts: int, kind: str, predicted_peak: float, latent: float
+    ) -> None:
+        await self._async_write_room(
+            room_id,
+            ts,
+            lambda store, series: store.write_forecast(
+                series, ts, kind, predicted_peak, latent
+            ),
+        )
+
     # --- Pièces supprimées (research R4) ---
 
     async def _async_reconcile(self) -> None:
@@ -404,12 +450,12 @@ class HistoryRecorder:
 
         pending_outdoor = self._pending_outdoor()
 
-        def _read() -> tuple[int, int, int, dict, list, dict]:
+        def _read() -> tuple[int, int, int, dict, list, dict, list, list]:
             series = store.find_active_series(area.id, _created(area))
             if series is None:
                 bucket = bucket_seconds(step, None)
                 start, end = grid_bounds(now, period_seconds, bucket)
-                return bucket, start, end, {}, [], store.read_outdoor(start, end, bucket)
+                return bucket, start, end, {}, [], store.read_outdoor(start, end, bucket), [], []
             max_duration = store.max_duration(series, now - period_seconds - 3600, now)
             bucket = bucket_seconds(step, max_duration)
             start, end = grid_bounds(now, period_seconds, bucket)
@@ -420,6 +466,9 @@ class HistoryRecorder:
                 store.read_measurements(series, start, end, bucket),
                 store.read_regulation(series, start, end),
                 store.read_outdoor(start, end, bucket),
+                # Spec 016 : coupures prévues et modes de régulation.
+                store.read_forecasts(series, start, end),
+                store.read_regulation_modes(series, start, end),
             )
 
         try:
@@ -430,6 +479,8 @@ class HistoryRecorder:
                 buckets,
                 regulation,
                 outdoor_buckets,
+                forecasts,
+                modes,
             ) = await self.hass.async_add_executor_job(_read)
         except Exception as err:  # noqa: BLE001
             _LOGGER.exception("Lecture de l'historique Heatwise impossible")
@@ -470,6 +521,14 @@ class HistoryRecorder:
                     "reason": state.reason,
                 }
                 for at, state in regulation
+            ],
+            "forecasts": [
+                {"at": _iso(at), "kind": kind, "predicted_peak": peak, "latent": latent}
+                for at, kind, peak, latent in forecasts
+            ],
+            "modes": [
+                {"at": _iso(at), "requested": requested, "effective": effective, "reason": reason}
+                for at, requested, effective, reason in modes
             ],
         }
 
