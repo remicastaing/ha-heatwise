@@ -91,12 +91,16 @@ def _assemble_room(
         "battery_entity_id": (
             sensors_module.battery_entity_for(hass, entity_id) if has_sensor else None
         ),
+        # Dernière preuve de vie : mesure écrite ou trame ZHA de même
+        # valeur (`sensors.last_heard`).
         "temperature_last_reported": (
-            state.last_reported.isoformat() if state is not None else None
+            sensors_module.last_heard(hass, state).isoformat()
+            if state is not None
+            else None
         ),
         # Spec 016 US5 : sonde muette tolérée (pièce à l'arrêt, température
         # stable) : ni périmée ni en arrêt de sécurité.
-        "sensor_stale": sensors_module.is_stale(state, dt_util.utcnow())
+        "sensor_stale": sensors_module.is_stale(hass, state, dt_util.utcnow())
         and not sensor_silent,
         "sensor_silent": sensor_silent,
         "sensor_missing": has_sensor and state is None,

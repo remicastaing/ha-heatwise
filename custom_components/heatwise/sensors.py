@@ -23,7 +23,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import TemperatureConverter
 
-from .const import OUTDOOR_DEVICE_CLASS
+from .const import OUTDOOR_DEVICE_CLASS, ZHA_DOMAIN
 from .regulation import SensorHealth
 
 KIND_TEMPERATURE = "temperature"
@@ -126,15 +126,64 @@ def battery_entity_for(hass: HomeAssistant, entity_id: str) -> str | None:
     return candidates[0] if candidates else None
 
 
-def is_stale(state: State | None, now: datetime) -> bool:
-    """Vrai si la dernière mesure numérique date de plus de `STALE_AFTER`.
+def _zha_last_seen(hass: HomeAssistant, entity_id: str) -> datetime | None:
+    """Dernière trame que ZHA a reçue de l'appareil portant l'entité.
+
+    ZHA ne met l'état d'une entité à jour que si la valeur change : une
+    sonde qui répète la même température ne fait pas bouger
+    `last_reported` (constat du 2026-12-02, specs/016 research R11bis).
+    La date de sa dernière trame se lit dans l'objet de la passerelle,
+    que la commande `zha/devices` expose aussi (`last_seen`). Rien n'est
+    importé de ZHA ; cette structure interne n'étant pas garantie, toute
+    surprise rend `None` et la règle retombe sur `last_reported`.
+    """
+    zha = hass.data.get(ZHA_DOMAIN)
+    if zha is None:
+        return None
+    entry = er.async_get(hass).async_get(entity_id)
+    if entry is None or entry.device_id is None:
+        return None
+    device = dr.async_get(hass).async_get(entry.device_id)
+    if device is None:
+        return None
+    ieees = {
+        identifier[1]
+        for identifier in device.identifiers
+        if len(identifier) == 2 and identifier[0] == ZHA_DOMAIN
+    }
+    if not ieees:
+        return None
+    try:
+        devices = zha.gateway_proxy.gateway.devices
+        seen = next(
+            (found.last_seen for ieee, found in devices.items() if str(ieee) in ieees),
+            None,
+        )
+        return None if seen is None else dt_util.utc_from_timestamp(float(seen))
+    except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def last_heard(hass: HomeAssistant, state: State) -> datetime:
+    """Dernière preuve de vie de la sonde : sa dernière mesure écrite dans
+    Home Assistant ou, si elle est plus récente, la dernière trame que ZHA
+    a reçue de son appareil (même valeur, état inchangé)."""
+    seen = _zha_last_seen(hass, state.entity_id)
+    if seen is None or seen <= state.last_reported:
+        return state.last_reported
+    return seen
+
+
+def is_stale(hass: HomeAssistant, state: State | None, now: datetime) -> bool:
+    """Vrai si la sonde ne s'est plus manifestée depuis plus de
+    `STALE_AFTER` (`last_heard`).
 
     Un état `unavailable` ou `unknown` n'est pas « périmé » : il est
     traité à part (indisponible / en attente, research R6).
     """
     if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
         return False
-    return now - state.last_reported > STALE_AFTER
+    return now - last_heard(hass, state) > STALE_AFTER
 
 
 def _rooms_using(hass: HomeAssistant, kind: str) -> dict[str, ar.AreaEntry]:
@@ -297,7 +346,7 @@ def outdoor_reading(
         value = float(raw)
     except (TypeError, ValueError):
         return SensorHealth.INVALID, None
-    if is_stale(state, now):
+    if is_stale(hass, state, now):
         return SensorHealth.STALE, None
     return SensorHealth.OK, _to_celsius(value, unit)
 

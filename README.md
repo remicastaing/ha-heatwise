@@ -261,6 +261,15 @@ dongle ci-dessus) :
    jamais de chauffe (une baisse de température produit une nouvelle
    mesure) ; pendant une chauffe, un silence reste un arrêt de sécurité.
 
+   Avec ZHA, une sonde dont la température ne change pas n'est pas muette
+   pour autant : elle continue d'émettre, mais ZHA ne met l'état à jour
+   que si la valeur diffère. Heatwise date donc la dernière preuve de vie
+   d'une sonde ZHA par la dernière trame reçue de l'appareil : tant
+   qu'elle a moins d'1 h, la dernière valeur reste une mesure fraîche et
+   la pièce est régulée normalement (elle chauffe si la consigne monte).
+   Les règles ci-dessus ne s'appliquent qu'à une sonde dont plus aucune
+   trame n'arrive.
+
 ## Assistant IA (MCP)
 
 Heatwise fournit une API d'outils « Heatwise » pour assistants IA. Le

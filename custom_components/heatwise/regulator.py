@@ -327,7 +327,7 @@ def sensor_reading(
         measured = float(state.state)
     except ValueError:
         return SensorHealth.INVALID, None
-    if sensors_module.is_stale(state, now):
+    if sensors_module.is_stale(hass, state, now):
         return SensorHealth.STALE, None
     return SensorHealth.OK, measured
 
@@ -968,7 +968,7 @@ class Regulator:
         sensor_state = self.hass.states.get(entity_id)
         if sensor_state is None:
             return health, measured
-        last = sensor_state.last_reported
+        last = sensors_module.last_heard(self.hass, sensor_state)
         if now - last > SILENT_MAX:
             return health, measured
         try:
