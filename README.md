@@ -231,7 +231,9 @@ dongle ci-dessus) :
      prévu) ;
    - **Anticipé** : coupe dès que le pic prévu après la coupure atteint la
      consigne, au plus tôt 10 min après le début de la chauffe ; la chauffe
-     ne reprend pas moins de 15 min après une coupure. L'arrêt à la
+     ne reprend pas moins de 15 min après une coupure, ni tant que la
+     chaleur encore stockée suffit à remonter la pièce au seuil de reprise
+     (la sonde ne la montre qu'environ 30 min plus tard). L'arrêt à la
      consigne reste garanti et les sécurités sont inchangées.
 
    Heatwise apprend seul, pour chaque pièce équipée d'une sonde et d'un

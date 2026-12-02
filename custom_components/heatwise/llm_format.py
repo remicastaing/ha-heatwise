@@ -205,6 +205,8 @@ def _regulation_mode(mode: dict[str, Any] | None) -> dict[str, Any] | None:
         "effective": mode.get("effective"),
         "fallback_reason": mode.get("fallback_reason"),
         "predicted_peak_c": mode.get("predicted_peak"),
+        # Pièce à l'arrêt : pic attendu de la chaleur encore stockée.
+        "stored_peak_c": mode.get("stored_peak"),
         "learning": learning.get("status"),
     }
 

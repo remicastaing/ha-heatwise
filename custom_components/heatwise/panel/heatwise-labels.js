@@ -48,6 +48,10 @@ export function regulationLabel(regulation, heating = false) {
       if (reason === "min_off") {
         return { kind: "idle", icon: "mdi:timer-sand", text: "Attente après arrêt" };
       }
+      // La chaleur encore stockée suffit : la reprise attend.
+      if (reason === "stored_heat") {
+        return { kind: "idle", icon: "mdi:heat-wave", text: "Chaleur stockée, reprise différée" };
+      }
       return { kind: "idle", icon: "mdi:thermostat-auto", text: "Régulée" };
     case "safety_stop": {
       const why = {

@@ -3203,6 +3203,11 @@ class HeatwisePanel extends LitElement {
             Pic prévu si le radiateur coupait maintenant : <strong>${mode.predicted_peak.toFixed(1)}°</strong>
           </p>`
         : ""}
+      ${mode.stored_peak != null
+        ? html`<p class="hint mode-hint">
+            Pic attendu de la chaleur encore stockée : <strong>${mode.stored_peak.toFixed(1)}°</strong>
+          </p>`
+        : ""}
       ${this._modeError ? html`<p class="dialog-error">${this._modeError}</p>` : ""}
       ${room.has_sensor ? this._renderLearning(learning) : html`<p class="hint">Une sonde est nécessaire.</p>`}
     `;
@@ -4502,7 +4507,11 @@ class HeatwisePanel extends LitElement {
       return "";
     }
     const applied = mode.effective === mode.requested;
-    const peak = mode.predicted_peak != null ? ` · pic prévu ${mode.predicted_peak.toFixed(1)}°` : "";
+    const peak = mode.predicted_peak != null
+      ? ` · pic prévu ${mode.predicted_peak.toFixed(1)}°`
+      : mode.stored_peak != null
+        ? ` · chaleur stockée → ${mode.stored_peak.toFixed(1)}°`
+        : "";
     const text = applied
       ? `${modeLabel(mode.requested)}${peak}`
       : `${modeLabel(mode.requested)} demandé — ${fallbackLabel(mode.fallback_reason)}`;

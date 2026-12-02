@@ -266,6 +266,7 @@ class RoomRegulation:
     effective_mode: str = REGULATION_MODE_CLASSIC
     fallback_reason: str | None = None
     predicted_peak: float | None = None
+    stored_peak: float | None = None
     charge: float | None = None
     last_heating: bool | None = None
     heating_since: datetime | None = None
@@ -288,6 +289,7 @@ class RoomRegulation:
             "predicted_peak": (
                 None if self.predicted_peak is None else round(self.predicted_peak, 1)
             ),
+            "stored_peak": None if self.stored_peak is None else round(self.stored_peak, 1),
         }
 
     def as_dict(self) -> dict[str, Any]:
@@ -867,6 +869,7 @@ class Regulator:
                 predicted_peak=state.predicted_peak,
                 heating_since=state.heating_since,
                 off_since=state.off_since,
+                stored_peak=state.stored_peak,
             )
         elif state.effective_mode == REGULATION_MODE_ANTICIPATED:
             inputs = RoomInputs(
@@ -878,6 +881,7 @@ class Regulator:
                 previous=state.decision,
                 heating_since=state.heating_since,
                 off_since=state.off_since,
+                stored_peak=state.stored_peak,
             )
         decision = regulation.decide(inputs, policy)
         self._after_decision(room_id, state, inputs, decision, now)
@@ -1039,6 +1043,7 @@ class Regulator:
         requested = self._modes.get(room_id, REGULATION_MODE_CLASSIC)
         state.requested_mode = requested
         state.predicted_peak = None
+        state.stored_peak = None
         state.charge = None
         if requested == REGULATION_MODE_CLASSIC:
             state.effective_mode, state.fallback_reason = REGULATION_MODE_CLASSIC, None
@@ -1057,6 +1062,9 @@ class Regulator:
             state.charge = charge
             if health == SensorHealth.OK and state.last_heating:
                 state.predicted_peak = thermal.predicted_peak(model, inputs.measured, charge)
+            elif health == SensorHealth.OK and model is not None and model.ready:
+                # Pièce à l'arrêt : même formule, pour la reprise (règle 4).
+                state.stored_peak = thermal.predicted_peak(model, inputs.measured, charge)
             if model is None or not model.ready:
                 reason = "learning_not_ready"
             elif charge is None:
@@ -1068,7 +1076,10 @@ class Regulator:
         except Exception:  # noqa: BLE001 — repli sur l'hystérésis
             _LOGGER.exception("Arrêt anticipé indisponible pour %s ; régulation classique", room_id)
             state.predicted_peak = None
+            state.stored_peak = None
             reason = "error"
+        if reason is not None or requested != REGULATION_MODE_ANTICIPATED:
+            state.stored_peak = None  # ne sert qu'à la règle anticipée
         if requested == REGULATION_MODE_OBSERVE:
             state.effective_mode, state.fallback_reason = REGULATION_MODE_OBSERVE, None
             return self.policy

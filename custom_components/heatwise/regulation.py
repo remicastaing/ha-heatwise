@@ -47,6 +47,7 @@ class Reason(StrEnum):
     # Spec 016 : coupure avant la consigne, reprise retardée.
     ANTICIPATED_STOP = "anticipated_stop"
     MIN_OFF = "min_off"
+    STORED_HEAT = "stored_heat"
     SENSOR_SILENT = "sensor_silent"
 
 
@@ -73,6 +74,8 @@ class RoomInputs:
     predicted_peak: float | None = None
     heating_since: datetime | None = None
     off_since: datetime | None = None
+    # Pic attendu de la seule chaleur encore stockée, pièce à l'arrêt.
+    stored_peak: float | None = None
 
 
 class RegulationPolicy(Protocol):
@@ -112,7 +115,10 @@ class AnticipatedPolicy:
     2. en chauffe depuis au moins `min_on` et pic prévu ≥ consigne →
        arrêt anticipé ;
     3. démarrage moins de `min_off` après la dernière coupure → attente ;
-    4. sinon, l'hystérésis.
+    4. démarrage alors que la chaleur encore stockée suffit à remonter au
+       seuil de reprise (`consigne − marge`) → attente : la sonde réagit
+       avec ~30 min de retard et ne montre pas encore cette chaleur ;
+    5. sinon, l'hystérésis.
     """
 
     min_on: timedelta
@@ -139,6 +145,13 @@ class AnticipatedPolicy:
             and inputs.now - inputs.off_since < self.min_off
         ):
             return Decision(False, Reason.MIN_OFF)
+        if (
+            not inputs.previous.heating
+            and classic.heating
+            and inputs.stored_peak is not None
+            and round(inputs.stored_peak, 1) >= round(inputs.target - self.margin, 1)
+        ):
+            return Decision(False, Reason.STORED_HEAT)
         return classic
 
 
