@@ -276,6 +276,10 @@ class HeatwiseSchedule extends LitElement {
       grid-template-columns: 44px repeat(7, minmax(0, 1fr));
       height: 100%;
       min-height: 600px;
+      /* Appui long au doigt : ni sélection de texte, ni loupe, ni menu iOS. */
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
     }
 
     .narrow .schedule-body {
@@ -529,10 +533,25 @@ class HeatwiseSchedule extends LitElement {
   connectedCallback() {
     super.connectedCallback();
     this._scheduleMinuteTick();
+    // `touch-action: pan-y` laisse le défilement vertical au navigateur, qui
+    // annulerait le geste (pointercancel) dès que le doigt glisse après l'appui
+    // long. Un écouteur touchmove non passif bloque ce défilement tant qu'une
+    // sélection au doigt est en cours.
+    this._onTouchMove = (event) => {
+      const state = this._pointerState;
+      if (state && state.isTouch && state.active && event.cancelable) {
+        event.preventDefault();
+      }
+    };
+    this.renderRoot.addEventListener("touchmove", this._onTouchMove, { passive: false });
   }
 
   disconnectedCallback() {
     super.disconnectedCallback();
+    if (this._onTouchMove) {
+      this.renderRoot.removeEventListener("touchmove", this._onTouchMove);
+      this._onTouchMove = null;
+    }
     if (this._minuteTimer) {
       clearTimeout(this._minuteTimer);
       this._minuteTimer = null;
@@ -694,6 +713,24 @@ class HeatwiseSchedule extends LitElement {
     if (!point) return;
     state.current = point;
     this._selection = { anchor: state.anchor, current: point };
+  }
+
+  _onGridPointerCancel(event) {
+    // Geste repris par le navigateur : on abandonne sans ouvrir de fenêtre.
+    const state = this._pointerState;
+    if (!state || state.pointerId !== event.pointerId) return;
+    if (state.longPressTimer) {
+      clearTimeout(state.longPressTimer);
+    }
+    this._pointerState = null;
+    this._selection = null;
+  }
+
+  _onGridContextMenu(event) {
+    // Sur Android, l'appui long ouvre le menu contextuel et annule le geste.
+    if (this._pointerState && this._pointerState.isTouch) {
+      event.preventDefault();
+    }
   }
 
   _onGridPointerUp(event) {
@@ -1151,7 +1188,8 @@ class HeatwiseSchedule extends LitElement {
           @pointerdown=${this._onGridPointerDown}
           @pointermove=${this._onGridPointerMove}
           @pointerup=${this._onGridPointerUp}
-          @pointercancel=${this._onGridPointerUp}
+          @pointercancel=${this._onGridPointerCancel}
+          @contextmenu=${this._onGridContextMenu}
         >
           <div class="hours-column">
             <div class="day-header"></div>
