@@ -13,6 +13,7 @@ redémarrage de Home Assistant (research R2).
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 import logging
 from typing import Any
@@ -34,7 +35,7 @@ from .const import (
     SIGNAL_RADIATORS_CHANGED,
 )
 from .history_recorder import get_history_recorder
-from .thermal import RoomThermalModel
+from .thermal import LearnedValue, RoomThermalModel
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -50,6 +51,12 @@ def _created(area: ar.AreaEntry) -> str:
     return area.created_at.isoformat()
 
 
+def _radio_ids(radiator_ids: list[str]) -> list[int]:
+    """Identités radio des radiateurs d'une pièce (clé de la table
+    `emission`)."""
+    return [int(i) for i in radiator_ids if str(i).isdigit()]
+
+
 class ThermalLearner:
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
@@ -58,6 +65,9 @@ class ThermalLearner:
         self._seed_until: int | None = None
         self._store: Store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
         self._radiators: dict[str, dict[str, Any]] = {}
+        # Spec 017 (research R3) : dernière valeur prête du retard et de la
+        # vitesse de montée de chaque pièce, gardée au-delà de la fenêtre.
+        self._learned: dict[str, dict[str, dict[str, Any]]] = {}
         self._unsubs: list[Any] = []
 
     # --- Cycle de vie ---
@@ -65,6 +75,9 @@ class ThermalLearner:
     async def async_start(self, regulator_started: datetime | None = None) -> None:
         data = await self._store.async_load() or {}
         self._radiators = dict(data.get("radiators", {}))
+        self._learned = {
+            room_id: dict(values) for room_id, values in data.get("learned", {}).items()
+        }
         await self._async_load_seed(regulator_started or dt_util.utcnow())
         await self.async_refresh()
         self._unsubs = [
@@ -156,16 +169,21 @@ class ThermalLearner:
                 models[area.id] = RoomThermalModel.empty("history_unavailable", now)
         else:
             start = now - thermal.WINDOW - int(LATENT_HISTORY.total_seconds())
-            jobs = [(area.id, _created(area), since.get(area.id)) for area in rooms]
+            jobs = [
+                (area.id, _created(area), since.get(area.id), _radio_ids(by_room[area.id]))
+                for area in rooms
+            ]
 
             def _learn() -> dict[str, RoomThermalModel]:
                 result: dict[str, RoomThermalModel] = {}
-                for room_id, created, room_since in jobs:
+                for room_id, created, room_since, radio_ids in jobs:
                     series = store.find_active_series(room_id, created)
                     if series is None:
                         result[room_id] = RoomThermalModel.empty("not_enough_cycles", now)
                         continue
-                    inputs = store.read_cycle_inputs(series, start, now + 1)
+                    inputs = store.read_cycle_inputs(
+                        series, start, now + 1, radiator_ids=radio_ids
+                    )
                     result[room_id] = thermal.learn(inputs, now, since=room_since)
                 return result
 
@@ -178,12 +196,63 @@ class ThermalLearner:
                     for area in rooms
                 }
 
+        models = await self._async_keep_learned(models, room_ids is None)
         if room_ids is None:
             for room_id in list(self._models):
                 if room_id not in models:
                     del self._models[room_id]
         self._models.update(models)
         hass.bus.async_fire(EVENT_THERMAL_LEARNING_UPDATED, {"room_ids": sorted(models)})
+
+    async def _async_save(self) -> None:
+        await self._store.async_save(
+            {"radiators": self._radiators, "learned": self._learned}
+        )
+
+    async def _async_keep_learned(
+        self, models: dict[str, RoomThermalModel], all_rooms: bool
+    ) -> dict[str, RoomThermalModel]:
+        """Mémorise le retard et la vitesse de montée prêts ; quand le
+        recalcul ne l'est plus faute de cycles, sert la valeur gardée,
+        marquée `stale` (FR-004)."""
+        changed = False
+        result: dict[str, RoomThermalModel] = {}
+        for room_id, model in models.items():
+            kept = self._learned.get(room_id, {})
+            updates: dict[str, LearnedValue] = {}
+            for key in ("start_delay", "ramp_rate"):
+                value: LearnedValue | None = getattr(model, key)
+                if value is not None and value.ready:
+                    entry = {
+                        "value": value.value,
+                        "cycles": value.cycles,
+                        "updated_at": value.updated_at,
+                    }
+                    stored = kept.get(key)
+                    if stored is None or (stored["value"], stored["cycles"]) != (
+                        entry["value"], entry["cycles"]
+                    ):
+                        self._learned.setdefault(room_id, {})[key] = entry
+                        changed = True
+                elif key in kept and (value is None or value.reason == "not_enough_cycles"):
+                    stored = kept[key]
+                    updates[key] = LearnedValue(
+                        stored["value"],
+                        stored["cycles"],
+                        thermal.STATUS_READY,
+                        None,
+                        stored["updated_at"],
+                        stale=True,
+                    )
+            result[room_id] = replace(model, **updates) if updates else model
+        if all_rooms:
+            for room_id in list(self._learned):
+                if room_id not in models:
+                    del self._learned[room_id]
+                    changed = True
+        if changed:
+            await self._async_save()
+        return result
 
     async def _async_track_radiators(
         self, by_room: dict[str, list[str]], now: int
@@ -200,13 +269,14 @@ class ThermalLearner:
                 changed = True
             elif known["ids"] != current:
                 self._radiators[room_id] = {"ids": current, "since": now}
+                self._learned.pop(room_id, None)
                 changed = True
         for room_id in list(self._radiators):
             if room_id not in by_room:
                 del self._radiators[room_id]
                 changed = True
         if changed:
-            await self._store.async_save({"radiators": self._radiators})
+            await self._async_save()
         return {
             room_id: entry["since"]
             for room_id, entry in self._radiators.items()

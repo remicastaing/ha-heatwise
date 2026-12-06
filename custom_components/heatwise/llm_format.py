@@ -208,7 +208,33 @@ def _regulation_mode(mode: dict[str, Any] | None) -> dict[str, Any] | None:
         # Pièce à l'arrêt : pic attendu de la chaleur encore stockée.
         "stored_peak_c": mode.get("stored_peak"),
         "learning": learning.get("status"),
+        # Spec 017 : retard entre l'ordre de marche et la première hausse à
+        # la sonde, vitesse de montée ensuite ; `None` tant que non appris.
+        "start_delay_min": _learned_value(learning.get("start_delay")),
+        "ramp_rate_c_per_h": _learned_value(learning.get("ramp_rate")),
+        # Température prévue à la fin de ce retard (relance anticipée).
+        "projected_c": mode.get("projected"),
+        # Consigne qui pilote le radiateur quand elle diffère de la consigne
+        # planifiée (préchauffage avant un créneau).
+        "regulation_target_c": mode.get("regulation_target"),
+        "preheat": _preheat(mode.get("preheat")),
     }
+
+
+def _preheat(preheat: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not preheat:
+        return None
+    return {
+        "target_c": preheat.get("target"),
+        "slot_starts_at": preheat.get("at"),
+        "applied": not preheat.get("shadow"),
+    }
+
+
+def _learned_value(learned: dict[str, Any] | None) -> float | None:
+    if not learned or learned.get("status") != "ready":
+        return None
+    return learned.get("value")
 
 
 # --- Planning (US4, US6) ---

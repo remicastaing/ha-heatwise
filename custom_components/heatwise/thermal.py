@@ -18,7 +18,7 @@ Les instants sont des secondes epoch UTC entières.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 from typing import Any, NamedTuple
 
@@ -49,6 +49,22 @@ OUTLIER_FACTOR = 3.0
 OUTLIER_FLOOR = 1.0  # °C : un appoint ou une fenêtre, pas du bruit de sonde
 OUTLIER_MIN_CYCLES = 5
 
+# --- Pilotage anticipé (spec 017, research R1, R2, R4, R5, R10) ---
+EMISSION_DELAY_MAX = 60  # s entre décision et émission, au-delà : `delayed`
+EMISSION_MATCH = 90  # s autour du départ ou de la coupure
+COLD_LATENT = 0.10  # charge maximale d'un départ à froid
+RISE_STEP = 0.2  # °C : première hausse visible à la sonde
+DELAY_MIN, DELAY_MAX = 10 * 60, 90 * 60
+RAMP_MIN, RAMP_MAX = 0.5, 8.0  # °C/h
+RAMP_MIN_HEATING = 15 * 60  # chauffe utile après le retard
+CUTOFF_LAG = 60  # s : la mesure qui a déclenché la coupure est dans le pas suivant
+MIN_DELAY_CYCLES = 3
+MIN_RAMP_CYCLES = 1
+DELAY_SPREAD_MAX = 10 * 60
+SLOPE_WINDOW_MIN, SLOPE_WINDOW_MAX = 45 * 60, 60 * 60
+FINE_STEP = 120  # s : pas maximal de l'historique pour le retard et la vitesse
+LEAD_MAX = 2 * 3600
+
 STATUS_READY = "ready"
 STATUS_LEARNING = "learning"
 
@@ -67,6 +83,14 @@ class RegulationRow(NamedTuple):
     reason: str | None
 
 
+class Emission(NamedTuple):
+    """Émission d'un ordre de chauffe (spec 017) ; `at` nul = abandon."""
+
+    at: int | None
+    requested_at: int
+    heating: bool
+
+
 @dataclass(frozen=True)
 class CycleInputs:
     """Ce que l'historique fournit pour une pièce sur une période.
@@ -74,12 +98,15 @@ class CycleInputs:
     - `measurements` : `(début, durée, température | None)` ;
     - `regulation` : lignes triées, la première pouvant être l'état
       antérieur au début de la période ;
-    - `radio` : `(instant, trames jetées cumulées)` du dongle (spec 015).
+    - `radio` : `(instant, trames jetées cumulées)` du dongle (spec 015) ;
+    - `emissions` : ordres de changement d'état émis vers les radiateurs
+      de la pièce (spec 017), vide pour l'historique antérieur.
     """
 
     measurements: Sequence[tuple[int, int, float | None]]
     regulation: Sequence[RegulationRow]
     radio: Sequence[tuple[int, int]] = ()
+    emissions: Sequence[Emission] = ()
 
 
 @dataclass(frozen=True)
@@ -93,6 +120,13 @@ class Cycle:
     peak: float | None
     peak_at: int | None
     excluded: str | None = None
+    # Spec 017 (research R1, R2, R4) : retard jusqu'à la première hausse
+    # visible (s), départ à froid, vitesse de montée (°C/h), historique au
+    # pas fin sur la durée utile.
+    delay: int | None = None
+    cold: bool = False
+    ramp: float | None = None
+    fine: bool = False
 
     @property
     def rise(self) -> float | None:
@@ -111,6 +145,33 @@ class LearningPoint:
 
 
 @dataclass(frozen=True)
+class LearnedValue:
+    """Grandeur apprise d'une pièce (spec 017, data-model.md) : retard au
+    démarrage en minutes ou vitesse de montée en °C/h."""
+
+    value: float | None
+    cycles: int
+    status: str
+    reason: str | None
+    updated_at: int
+    stale: bool = False  # valeur conservée, non recalculable aujourd'hui
+
+    @property
+    def ready(self) -> bool:
+        return self.status == STATUS_READY and self.value is not None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "value": None if self.value is None else round(self.value, 1),
+            "cycles": self.cycles,
+            "status": self.status,
+            "reason": self.reason,
+            "updated_at": self.updated_at,
+            "stale": self.stale,
+        }
+
+
+@dataclass(frozen=True)
 class RoomThermalModel:
     """Ce que Heatwise sait d'une pièce (data-model.md)."""
 
@@ -123,6 +184,8 @@ class RoomThermalModel:
     cycles_used: int
     discarded: dict[str, int] = field(default_factory=dict)
     updated_at: int = 0
+    start_delay: LearnedValue | None = None
+    ramp_rate: LearnedValue | None = None
 
     @classmethod
     def empty(
@@ -145,6 +208,8 @@ class RoomThermalModel:
             "cycles_used": self.cycles_used,
             "discarded": dict(self.discarded),
             "updated_at": self.updated_at,
+            "start_delay": None if self.start_delay is None else self.start_delay.as_dict(),
+            "ramp_rate": None if self.ramp_rate is None else self.ramp_rate.as_dict(),
         }
 
 
@@ -239,12 +304,51 @@ def _discarded_frames(radio: Sequence[tuple[int, int]], start: int, end: int) ->
     return total
 
 
+def _start_delay(
+    points: list[tuple[int, float]], start: int, restart_at: int | None
+) -> int | None:
+    """Secondes entre l'ordre de marche et la première hausse de
+    `RISE_STEP` au-dessus du minimum qui suit l'ordre (research R1). La
+    hausse peut survenir après la coupure, mais pas après une reprise."""
+    limit = start + DELAY_MAX
+    if restart_at is not None:
+        limit = min(limit, restart_at)
+    low = None
+    for t, value in points:
+        if t < start:
+            continue
+        if t > limit:
+            break
+        if low is None or value < low:
+            low = value
+        elif value >= low + RISE_STEP - 1e-9:
+            return t - start
+    return None
+
+
+def _delayed(emissions: Sequence[Emission], at: int, heating: bool) -> bool:
+    """Vrai si l'ordre décidé vers `at` a été émis plus d'une minute après
+    sa demande, ou abandonné (spec 017, research R10). Sans émission connue
+    autour de `at` (historique antérieur), rien n'est écarté."""
+    for emission in emissions:
+        if emission.heating != heating or abs(emission.requested_at - at) > EMISSION_MATCH:
+            continue
+        if emission.at is None or emission.at - emission.requested_at > EMISSION_DELAY_MAX:
+            return True
+    return False
+
+
 def extract_cycles(inputs: CycleInputs, now: int) -> list[Cycle]:
     """Cycles terminés (pic atteint ou fenêtre close), exploitables ou
     écartés avec leur raison. Un cycle dont le pic n'est pas encore connu
     n'est pas renvoyé."""
     rows = sorted(inputs.regulation, key=lambda r: r.at)
     points = _points(inputs.measurements)
+    transitions = heating_transitions(rows)
+    coarse = sorted(
+        start for start, duration, _ in inputs.measurements if duration > FINE_STEP
+    )
+    known_from = min([r.at for r in rows[:1]] + [p[0] for p in points[:1]], default=0)
 
     # Épisodes de chauffe : [indice de début, indice de fin (coupure)].
     episodes: list[tuple[int, int | None]] = []
@@ -294,9 +398,27 @@ def extract_cycles(inputs: CycleInputs, now: int) -> list[Cycle]:
         excluded = _exclusion(
             rows, points, inputs.radio, start, cutoff, end,
             cutoff_row, declined_at, temp_start, peak, previous_cutoff,
+            inputs.emissions,
         )
+        delay = _start_delay(points, start, restart_at)
+        ramp = None
+        if delay is not None and cutoff - start >= delay + RAMP_MIN_HEATING:
+            temp_rise = _value_at(points, start + delay)
+            temp_end = _value_at(points, cutoff + CUTOFF_LAG)
+            if temp_rise is not None and temp_end is not None:
+                ramp = (temp_end - temp_rise) * 3600 / (cutoff - start - delay)
+        useful_end = max(cutoff, start + (delay or 0))
+        cold = (
+            start - known_from >= LATENT_HISTORY
+            and latent(transitions, start - LATENT_HISTORY, start, TAU_DEFAULT_MIN)
+            <= COLD_LATENT
+        )
+        fine = not any(start - FINE_STEP <= t <= useful_end for t in coarse)
         cycles.append(
-            Cycle(start, cutoff, temp_start, temp_cutoff, peak, peak_at, excluded)
+            Cycle(
+                start, cutoff, temp_start, temp_cutoff, peak, peak_at, excluded,
+                delay=delay, cold=cold, ramp=ramp, fine=fine,
+            )
         )
         previous_cutoff = cutoff
     return cycles
@@ -314,6 +436,7 @@ def _exclusion(
     temp_start: float | None,
     peak: float | None,
     previous_cutoff: int | None,
+    emissions: Sequence[Emission] = (),
 ) -> str | None:
     if any(
         r.status == STATUS_SUSPENDED for r in rows if start - MANUAL_MARGIN <= r.at <= cutoff
@@ -327,6 +450,8 @@ def _exclusion(
     discarded = _discarded_frames(radio, start, cutoff)
     if discarded is None or discarded > 0:
         return "radio"
+    if _delayed(emissions, start, True) or _delayed(emissions, cutoff, False):
+        return "delayed"
     if _has_gap(points, start, end):
         return "gap"
     if declined_at is None or peak is None:
@@ -485,17 +610,103 @@ def learn(inputs: CycleInputs, now: int, since: int | None = None) -> RoomTherma
         if now - WINDOW <= c.cutoff and (since is None or c.start >= since)
     ]
     points, discarded = learning_points(cycles, heating_transitions(rows), history_start)
-    model = fit(points, now, discarded)
+    model = replace(
+        fit(points, now, discarded),
+        start_delay=learn_delay(cycles, now),
+        ramp_rate=learn_ramp(cycles, now),
+    )
     if (
         since is not None
         and model.reason == "not_enough_cycles"
         and now - since < WINDOW
     ):
-        model = RoomThermalModel(
-            model.status, "radiators_changed", model.tau_min, model.k, model.c,
-            model.mae, model.cycles_used, model.discarded, model.updated_at,
-        )
+        model = replace(model, reason="radiators_changed")
     return model
+
+
+# --- Retard au démarrage et vitesse de montée (spec 017, research R1–R3) ---
+
+# Un cycle écarté pour l'apprentissage de la montée après coupure reste
+# utilisable ici s'il n'a été écarté que parce que son pic a été interrompu.
+_USABLE = (None, "truncated")
+
+
+def _learned(
+    values: list[float],
+    now: int,
+    minimum: int,
+    low: float,
+    high: float,
+    spread_max: float | None,
+) -> LearnedValue:
+    if not values:
+        return LearnedValue(None, 0, STATUS_LEARNING, "not_enough_cycles", now)
+    value = _median(values)
+    if len(values) < minimum:
+        status, reason = STATUS_LEARNING, "not_enough_cycles"
+    elif not low <= value <= high:
+        status, reason = STATUS_LEARNING, "out_of_bounds"
+    elif spread_max is not None and _median([abs(v - value) for v in values]) > spread_max:
+        status, reason = STATUS_LEARNING, "scattered"
+    else:
+        status, reason = STATUS_READY, None
+    return LearnedValue(value, len(values), status, reason, now)
+
+
+def learn_delay(cycles: Sequence[Cycle], now: int) -> LearnedValue:
+    """Retard au démarrage en minutes : médiane sur les départs à froid."""
+    values = [
+        c.delay / 60
+        for c in cycles
+        if c.excluded in _USABLE and c.fine and c.cold and c.delay is not None
+    ]
+    return _learned(
+        values, now, MIN_DELAY_CYCLES, DELAY_MIN / 60, DELAY_MAX / 60, DELAY_SPREAD_MAX / 60
+    )
+
+
+def learn_ramp(cycles: Sequence[Cycle], now: int) -> LearnedValue:
+    """Vitesse de montée en °C/h, une fois le retard passé."""
+    values = [
+        c.ramp
+        for c in cycles
+        if c.excluded in _USABLE and c.fine and c.ramp is not None and c.ramp > 0
+    ]
+    return _learned(values, now, MIN_RAMP_CYCLES, RAMP_MIN, RAMP_MAX, None)
+
+
+def cooling_slope(
+    readings: Sequence[tuple[float, float]], now: float
+) -> float | None:
+    """Pente de la température en °C/s sur les `SLOPE_WINDOW_MIN` à
+    `SLOPE_WINDOW_MAX` dernières secondes, jamais positive (research R5).
+
+    `readings` : `(instant, température)` triés. `None` si aucune mesure
+    n'est assez ancienne (redémarrage) ou s'il n'y a pas de mesure récente.
+    """
+    if not readings:
+        return None
+    reference = None
+    for at, value in readings:
+        age = now - at
+        if SLOPE_WINDOW_MIN <= age <= SLOPE_WINDOW_MAX:
+            reference = (at, value)
+            break
+    if reference is None:
+        return None
+    last_at, last = readings[-1]
+    if last_at <= reference[0]:
+        return None
+    return min(0.0, (last - reference[1]) / (now - reference[0]))
+
+
+def lead_time(
+    delay_min: float, ramp: float, measured: float, target: float
+) -> float:
+    """Avance nécessaire (s) pour atteindre `target` : retard, plus l'écart
+    à combler à la vitesse de montée, plafonnée à `LEAD_MAX` (research R8)."""
+    gap = max(0.0, target - measured)
+    return min(float(LEAD_MAX), delay_min * 60 + gap / ramp * 3600)
 
 
 def predicted_peak(

@@ -177,15 +177,25 @@ async def _async_assemble_areas(
                 "effective": "classic",
                 "fallback_reason": None,
                 "predicted_peak": None,
+                "regulation_target": None,
+                "preheat": None,
+                "projected": None,
             }
         model = learner.model(area.id) if learner is not None else None
         if area.temperature_entity_id is None or model is None:
             mode["learning"] = None
         else:
-            mode["learning"] = {
+            learning = {
                 **model.as_dict(),
                 "updated_at": dt_util.utc_from_timestamp(model.updated_at).isoformat(),
             }
+            # Spec 017 : retard au démarrage (min) et vitesse de montée (°C/h).
+            for key in ("start_delay", "ramp_rate"):
+                if learning[key] is not None:
+                    learning[key]["updated_at"] = dt_util.utc_from_timestamp(
+                        learning[key]["updated_at"]
+                    ).isoformat()
+            mode["learning"] = learning
         return mode
 
     return [

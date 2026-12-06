@@ -343,6 +343,38 @@ def current_target(
     return settings["default_temperature"]
 
 
+def next_rise(
+    room_schedule: dict[str, Any],
+    settings: dict[str, Any],
+    now: datetime,
+    horizon: timedelta,
+) -> tuple[datetime, float] | None:
+    """Prochaine hausse de consigne de la programmation dans `horizon`
+    (spec 017, research R8) : `(instant, consigne à venir)`, ou `None`.
+
+    Une hausse est une limite de plage (début ou fin, aujourd'hui ou
+    demain) où la consigne applicable dépasse celle de la minute
+    précédente ; le programme (vacances, parité) est celui en vigueur à
+    cet instant. `now` est une heure murale locale.
+    """
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    limit = now + horizon
+    best: tuple[datetime, float] | None = None
+    for offset in (0, 1):
+        day_start = midnight + timedelta(days=offset)
+        program, _ = active_program(room_schedule, settings["vacation_mode"], day_start)
+        day = get_week(room_schedule, program)[day_start.weekday()]
+        for minute in sorted({0, *(s["start"] for s in day), *(s["end"] for s in day)}):
+            at = day_start + timedelta(minutes=minute)
+            if not now < at <= limit:
+                continue
+            after = current_target(room_schedule, settings, at)
+            before = current_target(room_schedule, settings, at - timedelta(minutes=1))
+            if after > before and (best is None or at < best[0]):
+                best = (at, after)
+    return best
+
+
 def copy_room_schedule(room_schedule: dict[str, Any]) -> dict[str, Any]:
     """Copie profonde et indépendante d'une programmation de pièce
     (parité, semaines habituelles, vacances) — utilisée en interne par

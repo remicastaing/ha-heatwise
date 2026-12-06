@@ -353,7 +353,7 @@ async def async_set_heating(
         raise RFPlayerNotConfiguredError()
 
     transmitter_id = entry["transmitter_id"]
-    await client.async_set_heating(transmitter_id, heating=heating)
+    await client.async_set_heating(transmitter_id, heating=heating, nature="manual")
     await _async_set_heating_state(hass, transmitter_id, heating)
     _cancel_auto_off(hass, radiator_id)
 
@@ -367,7 +367,7 @@ async def async_set_heating(
             if not pop_auto_off_if(hass, radiator_id, token):
                 return
             try:
-                await client.async_set_heating(transmitter_id, heating=False)
+                await client.async_set_heating(transmitter_id, heating=False, nature="manual")
             except RFPlayerUnreachable:
                 _LOGGER.warning(
                     "Dongle injoignable : impossible d'envoyer l'ordre "
@@ -388,9 +388,10 @@ async def async_apply_regulation(
     radiator_id: str,
     *,
     heating: bool,
+    nature: str = "order",
 ) -> None:
     """Envoie un ordre de la régulation automatique (spec 008, FR-012,
-    FR-013).
+    FR-013). `nature` qualifie l'émission dans l'historique (spec 017).
 
     Contrairement à `async_set_heating` (ordre manuel), aucune minuterie
     d'arrêt automatique n'est armée (FR-016). L'état `heating` n'est
@@ -400,7 +401,7 @@ async def async_apply_regulation(
     if client is None:
         raise RFPlayerNotConfiguredError()
     transmitter_id = int(radiator_id)
-    await client.async_set_heating(transmitter_id, heating=heating)
+    await client.async_set_heating(transmitter_id, heating=heating, nature=nature)
     await _async_set_heating_state(hass, transmitter_id, heating)
 
 
@@ -431,7 +432,7 @@ async def async_force_stop_all(hass: HomeAssistant, client: RFPlayerClient | Non
         transmitter_id = entry["transmitter_id"]
         if client is not None:
             try:
-                await client.async_set_heating(transmitter_id, heating=False)
+                await client.async_set_heating(transmitter_id, heating=False, nature="manual")
             except RFPlayerUnreachable:
                 _LOGGER.warning(
                     "Dongle injoignable : impossible d'envoyer l'ordre "
@@ -450,7 +451,7 @@ async def async_force_stop_all(hass: HomeAssistant, client: RFPlayerClient | Non
     for transmitter_id in test_ids:
         if client is not None:
             try:
-                await client.async_set_heating(transmitter_id, heating=False)
+                await client.async_set_heating(transmitter_id, heating=False, nature="manual")
             except RFPlayerUnreachable:
                 _LOGGER.warning(
                     "Dongle injoignable : impossible d'arrêter le test de "
@@ -498,7 +499,7 @@ async def async_start_heating_test(
         raise RFPlayerNotConfiguredError()
     await _async_check_unregistered(hass, transmitter_id)
 
-    delay = await client.async_set_heating(transmitter_id, heating=True)
+    delay = await client.async_set_heating(transmitter_id, heating=True, nature="manual")
     _cancel_test_timer(hass, transmitter_id)
     await _async_update_heating_tests(hass, add=transmitter_id)
 
@@ -511,7 +512,7 @@ async def async_start_heating_test(
             return
         del timers[transmitter_id]
         try:
-            await client.async_set_heating(transmitter_id, heating=False)
+            await client.async_set_heating(transmitter_id, heating=False, nature="manual")
         except RFPlayerUnreachable:
             # L'identité reste persistée : arrêt retenté au démarrage, et
             # le récepteur coupe de lui-même au bout d'1 h sans trame.
@@ -532,7 +533,7 @@ async def async_start_heating_test(
 async def _async_send_test_stop(
     hass: HomeAssistant, client: RFPlayerClient, transmitter_id: int
 ) -> float:
-    delay = await client.async_set_heating(transmitter_id, heating=False)
+    delay = await client.async_set_heating(transmitter_id, heating=False, nature="manual")
     _cancel_test_timer(hass, transmitter_id)
     await _async_update_heating_tests(hass, remove=transmitter_id)
     return delay
@@ -615,7 +616,7 @@ async def async_delete_radiator(
         radio_sent = False
     else:
         try:
-            await client.async_set_heating(transmitter_id, heating=False)
+            await client.async_set_heating(transmitter_id, heating=False, nature="manual")
         except RFPlayerUnreachable:
             if not force:
                 raise

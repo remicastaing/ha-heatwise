@@ -51,6 +51,7 @@ from .history import (
 )
 from .history_store import HistoryStore
 from .regulation import SensorHealth
+from .rfplayer_client import EmissionEvent
 from .regulator import (
     STATUS_NOT_REGULATED,
     effective_target,
@@ -417,6 +418,33 @@ class HistoryRecorder:
                 series, ts, kind, predicted_peak, latent
             ),
         )
+
+    # --- Émissions radio (spec 017, contracts/radio-emission.md) ---
+
+    @callback
+    def on_emission(self, event: EmissionEvent) -> None:
+        """Rappel du client radio : sans E/S, l'écriture part en tâche."""
+        self.hass.async_create_task(self.async_record_emission(event))
+
+    async def async_record_emission(self, event: EmissionEvent) -> None:
+        """Enregistre l'émission effective d'un ordre de chauffe, ou son
+        abandon. L'historique ne bloque jamais la radio : toute erreur est
+        journalisée."""
+        store = self._store
+        if store is None:
+            return
+        at = None if event.at is None else round(event.at)
+        try:
+            await self.hass.async_add_executor_job(
+                store.write_emission,
+                event.transmitter_id,
+                round(event.requested_at),
+                at,
+                event.heating,
+                event.nature,
+            )
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Écriture d'une émission radio impossible")
 
     # --- Pièces supprimées (research R4) ---
 

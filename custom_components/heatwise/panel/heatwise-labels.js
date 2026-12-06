@@ -32,6 +32,10 @@ export function regulationLabel(regulation, heating = false) {
   }
   switch (status) {
     case "heating":
+      // Spec 017 : chauffe lancée d'après la température projetée.
+      if (reason === "anticipated_start") {
+        return { kind: "heating", icon: "mdi:fire", text: "Chauffe (relance anticipée)" };
+      }
       return { kind: "heating", icon: "mdi:fire", text: "Chauffe" };
     case "idle":
       if (reason === "target_reached") {
@@ -51,6 +55,10 @@ export function regulationLabel(regulation, heating = false) {
       // La chaleur encore stockée suffit : la reprise attend.
       if (reason === "stored_heat") {
         return { kind: "idle", icon: "mdi:heat-wave", text: "Chaleur stockée, reprise différée" };
+      }
+      // Spec 017 : la chaleur arriverait après la fin du créneau.
+      if (reason === "slot_ending") {
+        return { kind: "idle", icon: "mdi:timer-off-outline", text: "Fin de créneau proche" };
       }
       return { kind: "idle", icon: "mdi:thermostat-auto", text: "Régulée" };
     case "safety_stop": {
@@ -137,6 +145,8 @@ export function learningReasonLabel(reason) {
       history_unavailable: "historique indisponible",
       radiators_changed: "radiateurs modifiés, apprentissage repris",
       no_sensor: "pas de sonde",
+      scattered: "mesures trop dispersées",
+      out_of_bounds: "valeur invraisemblable",
     }[reason] || reason
   );
 }
@@ -151,8 +161,23 @@ export function discardedLabel(reason) {
       no_effect: "chauffe sans effet",
       uncommanded_heat: "chaleur non commandée",
       radio: "ordres radio incertains",
+      delayed: "ordre émis en retard",
       outlier: "cycle aberrant",
       latent_unknown: "chauffes antérieures inconnues",
     }[reason] || reason
+  );
+}
+
+// Spec 017 : repères de l'historique (table `forecast`).
+export function forecastLabel(kind) {
+  return (
+    {
+      anticipated_cut: "Arrêt anticipé — pic prévu",
+      shadow_cut: "Coupure simulée — pic prévu",
+      anticipated_start: "Relance anticipée — température projetée",
+      shadow_start: "Relance simulée — température projetée",
+      preheat: "Début du préchauffage — consigne visée",
+      shadow_preheat: "Préchauffage simulé — consigne visée",
+    }[kind] || kind
   );
 }

@@ -229,12 +229,29 @@ dongle ci-dessus) :
    - **Observation** : régulation classique ; Heatwise calcule où il
      aurait coupé, et l'historique le montre (repère en pointillés, pic
      prévu) ;
-   - **Anticipé** : coupe dès que le pic prévu après la coupure atteint la
-     consigne, au plus tôt 10 min après le début de la chauffe ; la chauffe
-     ne reprend pas moins de 15 min après une coupure, ni tant que la
-     chaleur encore stockée suffit à remonter la pièce au seuil de reprise
-     (la sonde ne la montre qu'environ 30 min plus tard). L'arrêt à la
-     consigne reste garanti et les sécurités sont inchangées.
+   - **Anticipé** : Heatwise décide d'après la température que la pièce
+     aura, pas d'après celle qu'elle a (la sonde ne voit la chaleur
+     qu'environ 30 min après l'ordre) :
+     - *arrêt anticipé* : coupe dès que le pic prévu après la coupure
+       atteint la consigne + 0,2 °C, au plus tôt 10 min après le début de
+       la chauffe ;
+     - *relance anticipée* : relance quand la température prévue à la fin
+       du retard au démarrage passera sous consigne − 0,3 °C, sans
+       attendre que la sonde y soit — jamais avant que la chaleur de la
+       chauffe précédente soit arrivée, ni moins de 15 min après une
+       coupure ;
+     - *préchauffage* : avant un créneau plus chaud d'au moins 0,5 °C,
+       commence à chauffer pour que la consigne soit atteinte au début du
+       créneau (avance = retard + écart à combler / vitesse de montée, au
+       plus 2 h). La consigne affichée et historisée reste celle du
+       programme ; le panneau indique « Préchauffage pour 21° … ». Une
+       consigne temporaire posée à la main n'est pas préchauffée ;
+     - en fin de créneau, plus de relance si la chaleur arriverait après
+       sa fin.
+
+     L'arrêt à la consigne reste garanti et les sécurités sont inchangées.
+     En **Observation**, relances et préchauffages sont calculés, affichés
+     et enregistrés (repères en pointillés) sans être appliqués.
 
    Heatwise apprend seul, pour chaque pièce équipée d'une sonde et d'un
    radiateur, combien la pièce monte encore après une coupure selon la
@@ -246,9 +263,30 @@ dongle ci-dessus) :
    est « prêt » à partir de 3 cycles exploitables et d'une erreur moyenne
    de prévision du pic d'au plus 0,5 °C ; il repart de zéro si les
    radiateurs de la pièce changent. Tant qu'il n'est pas prêt, après un
-   redémarrage sans historique récent, ou après deux pics hors de la
-   bande de confort, une pièce en mode anticipé est régulée comme en
+   redémarrage sans historique récent, ou après deux pics consécutifs
+   nettement hors cible (plus de 0,6 °C sous la consigne ou plus de
+   0,8 °C au-dessus), une pièce en mode anticipé est régulée comme en
    classique, et le panneau l'indique avec la raison.
+
+   Heatwise apprend aussi, sur les mêmes cycles, le **retard au
+   démarrage** (temps entre l'ordre de marche et la première hausse de
+   0,2 °C, sur les départs à froid ; prêt à partir de 3 cycles
+   concordants) et la **vitesse de montée** (°C/h une fois le retard
+   passé, sur les chauffes d'au moins retard + 15 min ; une chauffe
+   suffit). Ils ne s'apprennent qu'avec un historique au pas de 2 min au
+   plus (réglage « Fréquence d'enregistrement » à 1 min conseillé). Une
+   valeur prête est conservée quand les cycles récents manquent, avec sa
+   date. Sans retard appris, pas de relance anticipée ; sans vitesse, pas
+   de préchauffage ; si l'arrêt anticipé n'est pas effectif, ni l'un ni
+   l'autre.
+
+   **Ordres radio** : après chaque coupure décidée par la régulation
+   (tous modes), l'ordre d'arrêt est répété une fois 3 min plus tard.
+   L'heure réelle d'émission de chaque ordre (ou son abandon) est
+   enregistrée dans la table `emission` de la base d'historique, avec
+   l'heure de la demande ; un cycle dont un ordre est parti plus d'une
+   minute après sa demande est écarté de l'apprentissage (« ordre émis en
+   retard »).
 13. **Sondes silencieuses** : certaines sondes (Sonoff SNZB-02D) ne
    rapportent la température qu'à chaque variation d'environ 0,2 °C et se
    taisent quand elle est stable. Avec l'option « Tolérer les sondes

@@ -80,9 +80,22 @@ LATENT_HISTORY = timedelta(hours=8)
 # au plus 15 min après son pic (research R4).
 LEARNING_REFRESH = timedelta(minutes=15)
 # Bande élargie hors de laquelle un pic compte comme un raté (research R6).
-MISS_BELOW = 0.3
+# Spec 017 (R9) : le seuil bas passe de 0,3 à 0,6 °C ; avec un pic visé à
+# consigne + 0,2 °C, c'est une erreur de 0,8 °C, signe d'un modèle faux.
+MISS_BELOW = 0.6
 MISS_ABOVE = 0.8
 MISSES_BEFORE_FALLBACK = 2
+# --- Pilotage anticipé (spec 017) ---
+# Pic visé au-dessus de la consigne par l'arrêt anticipé (research R7).
+PEAK_AIM = 0.2
+# Préchauffage : avance maximale (et horizon de recherche d'une hausse),
+# hausse minimale préchauffée (research R8).
+PREHEAT_MAX = timedelta(hours=2)
+PREHEAT_MIN_RISE = 0.5
+# Répétition de l'ordre d'arrêt après une coupure de régulation, et délai
+# au-delà duquel elle est abandonnée (research R11).
+STOP_REPEAT_DELAY = timedelta(minutes=3)
+STOP_REPEAT_GIVE_UP = timedelta(minutes=10)
 # Sonde silencieuse (US5, research R11) : silence toléré au plus 12 h, si
 # la température a varié d'au plus 0,2 °C dans l'heure précédant la
 # dernière mesure, observée au moins 45 min.

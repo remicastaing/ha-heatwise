@@ -10,14 +10,15 @@ instants en secondes epoch UTC (research R9).
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 import sqlite3
 import threading
 
 from .history import MeasurementPoint, RegulationState
-from .thermal import CycleInputs, RegulationRow
+from .thermal import CycleInputs, Emission, RegulationRow
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS series (
@@ -72,6 +73,14 @@ CREATE TABLE IF NOT EXISTS forecast (
     predicted_peak INTEGER NOT NULL,
     latent INTEGER NOT NULL,
     PRIMARY KEY (series_id, at, kind)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS emission (
+    radiator_id INTEGER NOT NULL,
+    requested_at INTEGER NOT NULL,
+    at INTEGER,
+    heating INTEGER NOT NULL,
+    nature TEXT NOT NULL,
+    PRIMARY KEY (radiator_id, requested_at, nature)
 ) WITHOUT ROWID;
 """
 
@@ -373,10 +382,58 @@ class HistoryStore:
             ).fetchall()
         return [(at, kind, peak / 100, latent / 1000) for at, kind, peak, latent in rows]
 
-    def read_cycle_inputs(self, series_id: int, start: int, end: int) -> CycleInputs:
+    # --- Émissions radio (spec 017, research R10) ---
+
+    def write_emission(
+        self,
+        radiator_id: int,
+        requested_at: int,
+        at: int | None,
+        heating: bool,
+        nature: str,
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO emission VALUES (?, ?, ?, ?, ?)",
+                (radiator_id, requested_at, at, int(heating), nature),
+            )
+
+    def read_emissions(
+        self,
+        radiator_ids: Sequence[int],
+        start: int,
+        end: int,
+        nature: str | None = None,
+    ) -> list[tuple[int, int, int | None, bool, str]]:
+        """`(radiateur, demandé à, émis à | None, chauffe, nature)` des ordres
+        demandés sur `[start, end)`, triés par heure de demande."""
+        ids = [int(i) for i in radiator_ids]
+        if not ids:
+            return []
+        marks = ",".join("?" * len(ids))
+        query = (
+            "SELECT radiator_id, requested_at, at, heating, nature FROM emission"
+            f" WHERE radiator_id IN ({marks}) AND requested_at >= ? AND requested_at < ?"
+        )
+        params: list = [*ids, start, end]
+        if nature is not None:
+            query += " AND nature = ?"
+            params.append(nature)
+        with self._lock:
+            rows = self._conn.execute(query + " ORDER BY requested_at", params).fetchall()
+        return [(r, q, a, bool(h), n) for r, q, a, h, n in rows]
+
+    def read_cycle_inputs(
+        self,
+        series_id: int,
+        start: int,
+        end: int,
+        radiator_ids: Sequence[int] = (),
+    ) -> CycleInputs:
         """Entrées de l'apprentissage sur `[start, end)` : mesures brutes,
         changements de régulation (précédés de l'état antérieur ramené à
-        `start`) et trames jetées cumulées du dongle."""
+        `start`), trames jetées cumulées du dongle et ordres de changement
+        d'état émis vers les radiateurs donnés."""
         with self._lock:
             measurements = self._conn.execute(
                 "SELECT start, duration, temperature FROM measurements"
@@ -396,4 +453,10 @@ class HistoryStore:
             measurements=[(s, d, _to_float(t, 100)) for s, d, t in measurements],
             regulation=regulation,
             radio=[(at, count) for at, count in radio],
+            emissions=[
+                Emission(at, requested, heating)
+                for _, requested, at, heating, _ in self.read_emissions(
+                    radiator_ids, start, end, nature="order"
+                )
+            ],
         )

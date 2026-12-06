@@ -28,7 +28,7 @@ from .const import DOMAIN
 from .history_recorder import HistoryRecorder
 from .radio_quota import QuotaMonitor
 from .regulator import Regulator
-from .rfplayer_client import RFPlayerClient
+from .rfplayer_client import EmissionEvent, RFPlayerClient
 from .thermal_learner import ThermalLearner
 
 PANEL_DIR = Path(__file__).parent / "panel"
@@ -63,6 +63,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if client is not None:
         await client.async_connect()
     hass.data.setdefault(DOMAIN, {})["client"] = client
+    if client is not None:
+        # Spec 017 : heure réelle d'émission de chaque ordre, écrite dans
+        # l'historique dès qu'il est démarré (rien avant).
+        def _on_emission(event: EmissionEvent) -> None:
+            recorder = hass.data.get(DOMAIN, {}).get("history")
+            if recorder is not None:
+                recorder.on_emission(event)
+
+        client.on_emission = _on_emission
 
     # Sécurité (principe I, FR-021) : au démarrage, tous les radiateurs
     # déjà enregistrés repartent éteints, qu'ils aient été en chauffe ou
@@ -139,6 +148,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if domain_data is not None:
         client = domain_data.pop("client", None)
         if client is not None:
+            client.on_emission = None
             await client.async_close()
 
     return True

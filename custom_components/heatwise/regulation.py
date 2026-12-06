@@ -48,6 +48,10 @@ class Reason(StrEnum):
     ANTICIPATED_STOP = "anticipated_stop"
     MIN_OFF = "min_off"
     STORED_HEAT = "stored_heat"
+    # Spec 017 : relance d'après la température projetée, démarrage évité
+    # en fin de créneau.
+    ANTICIPATED_START = "anticipated_start"
+    SLOT_ENDING = "slot_ending"
     SENSOR_SILENT = "sensor_silent"
 
 
@@ -76,6 +80,12 @@ class RoomInputs:
     off_since: datetime | None = None
     # Pic attendu de la seule chaleur encore stockée, pièce à l'arrêt.
     stored_peak: float | None = None
+    # Spec 017 (contracts/regulation-policy.md) : température prévue à la
+    # fin du retard au démarrage, consigne en vigueur à cet instant, pic de
+    # la dernière coupure passé. `target` est la consigne de régulation.
+    projected: float | None = None
+    target_ahead: float | None = None
+    peak_passed: bool = False
 
 
 class RegulationPolicy(Protocol):
@@ -107,48 +117,74 @@ class HysteresisPolicy:
 
 @dataclass(frozen=True)
 class AnticipatedPolicy:
-    """Arrêt anticipé (spec 016, research R5) : compose l'hystérésis et ne
-    peut que couper plus tôt ou retarder un démarrage, jamais chauffer
-    davantage (FR-009).
+    """Pilotage anticipé (specs 016 et 017, contracts/regulation-policy.md).
+
+    En chauffe :
 
     1. consigne atteinte → arrêt (garanti) ;
-    2. en chauffe depuis au moins `min_on` et pic prévu ≥ consigne →
-       arrêt anticipé ;
-    3. démarrage moins de `min_off` après la dernière coupure → attente ;
-    4. démarrage alors que la chaleur encore stockée suffit à remonter au
-       seuil de reprise (`consigne − marge`) → attente : la sonde réagit
-       avec ~30 min de retard et ne montre pas encore cette chaleur ;
-    5. sinon, l'hystérésis.
+    2. depuis au moins `min_on` et pic prévu ≥ consigne + `peak_aim` →
+       arrêt anticipé.
+
+    À l'arrêt, quand l'hystérésis ou la projection demandent la marche :
+
+    3. fin de créneau : la consigne à la fin du retard est plus basse et
+       déjà tenue → pas de démarrage, la chaleur arriverait trop tard ;
+    4. moins de `min_off` après la dernière coupure → attente ;
+    5. relance anticipée : pic de la dernière coupure passé et température
+       projetée à la fin du retard sous le seuil de reprise → marche, sans
+       attendre que la sonde y soit ;
+    6. démarrage classique alors que la chaleur encore stockée suffit à
+       remonter au seuil de reprise → attente.
+
+    Sinon, l'hystérésis. Jamais de chauffe quand la mesure a atteint la
+    consigne de régulation ; sans les entrées de la spec 017 et avec
+    `peak_aim = 0`, la décision est celle de la spec 016.
     """
 
     min_on: timedelta
     min_off: timedelta
     margin: float = DEFAULT_MARGIN
+    # Spec 017 : pic visé au-dessus de la consigne (0 = règle de la spec 016).
+    peak_aim: float = 0.0
 
     def decide(self, inputs: RoomInputs) -> Decision:
         classic = HysteresisPolicy(self.margin).decide(inputs)
         if classic.reason == Reason.TARGET_REACHED:
             return classic
-        if (
-            inputs.previous.heating
-            and classic.heating
-            and inputs.predicted_peak is not None
-            and round(inputs.predicted_peak, 1) >= round(inputs.target, 1)
-            and inputs.heating_since is not None
-            and inputs.now - inputs.heating_since >= self.min_on
-        ):
-            return Decision(False, Reason.ANTICIPATED_STOP)
-        if (
-            not inputs.previous.heating
-            and classic.heating
-            and inputs.off_since is not None
-            and inputs.now - inputs.off_since < self.min_off
-        ):
+        if inputs.previous.heating:
+            if (
+                classic.heating
+                and inputs.predicted_peak is not None
+                and round(inputs.predicted_peak, 1) >= round(inputs.target + self.peak_aim, 1)
+                and inputs.heating_since is not None
+                and inputs.now - inputs.heating_since >= self.min_on
+            ):
+                return Decision(False, Reason.ANTICIPATED_STOP)
+            return classic
+
+        assert inputs.measured is not None
+        measured = round(inputs.measured, 1)
+        # Une consigne plus haute à venir relève du préchauffage (régulateur).
+        ahead = inputs.target
+        if inputs.target_ahead is not None:
+            ahead = min(inputs.target, inputs.target_ahead)
+        restart = round(ahead - self.margin, 1)
+        # Projection sous le seuil de reprise de la consigne à venir.
+        early = (
+            inputs.projected is not None
+            and inputs.peak_passed
+            and round(inputs.projected, 1) < restart
+        )
+        if not (classic.heating or early):
+            return classic
+        if round(ahead, 1) < round(inputs.target, 1) and measured >= restart and not early:
+            return Decision(False, Reason.SLOT_ENDING)
+        if inputs.off_since is not None and inputs.now - inputs.off_since < self.min_off:
             return Decision(False, Reason.MIN_OFF)
+        if early and (not classic.heating or measured >= restart):
+            return Decision(True, Reason.ANTICIPATED_START)
         if (
-            not inputs.previous.heating
-            and classic.heating
-            and inputs.stored_peak is not None
+            inputs.stored_peak is not None
             and round(inputs.stored_peak, 1) >= round(inputs.target - self.margin, 1)
         ):
             return Decision(False, Reason.STORED_HEAT)

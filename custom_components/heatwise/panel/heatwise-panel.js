@@ -3208,6 +3208,27 @@ class HeatwisePanel extends LitElement {
             Pic attendu de la chaleur encore stockée : <strong>${mode.stored_peak.toFixed(1)}°</strong>
           </p>`
         : ""}
+      ${mode.preheat
+        ? html`<p class="hint mode-hint">
+            <ha-icon icon="mdi:clock-start"></ha-icon>
+            Préchauffage pour <strong>${mode.preheat.target.toFixed(1)}°</strong>
+            ${formatMoment(mode.preheat.at)}${mode.preheat.shadow
+              ? " (observation : calculé, non appliqué)"
+              : ""}
+          </p>`
+        : ""}
+      ${mode.regulation_target != null
+        ? html`<p class="hint mode-hint">
+            Consigne de régulation : <strong>${mode.regulation_target.toFixed(1)}°</strong>
+            (la consigne du programme reste affichée sur la pièce)
+          </p>`
+        : ""}
+      ${mode.projected != null && learning && learning.start_delay && learning.start_delay.value != null
+        ? html`<p class="hint mode-hint">
+            Température prévue dans ${Math.round(learning.start_delay.value)} min :
+            <strong>${mode.projected.toFixed(1)}°</strong>
+          </p>`
+        : ""}
       ${this._modeError ? html`<p class="dialog-error">${this._modeError}</p>` : ""}
       ${room.has_sensor ? this._renderLearning(learning) : html`<p class="hint">Une sonde est nécessaire.</p>`}
     `;
@@ -3236,8 +3257,26 @@ class HeatwisePanel extends LitElement {
           ${discarded ? html`<span>écartés : ${discarded}</span>` : ""}
           ${learning.updated_at ? html`<span>calculé ${formatMoment(learning.updated_at)}</span>` : ""}
         </div>
+        <div class="learning-facts">
+          ${this._renderLearned("Retard au départ", learning.start_delay, "min", 0)}
+          ${this._renderLearned("Vitesse de montée", learning.ramp_rate, "°C/h", 1)}
+        </div>
       </div>
     `;
+  }
+
+  // Spec 017 : retard au démarrage et vitesse de montée appris.
+  _renderLearned(label, learned, unit, digits) {
+    if (!learned || learned.value == null) {
+      return html`<span>${label} : en cours</span>`;
+    }
+    const cycles = `${learned.cycles} cycle${learned.cycles > 1 ? "s" : ""}`;
+    const value = `${learned.value.toFixed(digits).replace(".", ",")} ${unit}`;
+    if (learned.status !== "ready") {
+      return html`<span>${label} : ${value} — en cours (${cycles}, ${learningReasonLabel(learned.reason)})</span>`;
+    }
+    const age = learned.stale ? `, valeur conservée, calculée ${formatMoment(learned.updated_at)}` : "";
+    return html`<span>${label} : ${value} (${cycles}${age})</span>`;
   }
 
   async _setRegulationMode(room, mode) {

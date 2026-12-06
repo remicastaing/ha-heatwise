@@ -1,5 +1,5 @@
 import { LitElement, html, svg, css } from "./vendor/lit-core.min.js";
-import { modeLabel, regulationLabel } from "./heatwise-labels.js";
+import { forecastLabel, modeLabel, regulationLabel } from "./heatwise-labels.js";
 
 // Spec 010 : graphique de l'historique d'une pièce (research R7). SVG
 // dessiné à la largeur réelle du conteneur (lisible sur téléphone,
@@ -537,8 +537,8 @@ class HeatwiseHistory extends LitElement {
         ${this._forecasts(g).map(
           (f) => svg`
             <line x1=${f.x} x2=${f.x} y1=${MARGIN.top} y2=${bottom} stroke=${FORECAST_COLOR}
-              stroke-width="1.2" stroke-dasharray=${f.kind === "shadow_cut" ? "3 3" : "none"} opacity="0.8"></line>
-            <circle cx=${f.x} cy=${g.yTemp(f.predicted_peak)} r="3.5" fill=${f.kind === "shadow_cut" ? "none" : FORECAST_COLOR}
+              stroke-width="1.2" stroke-dasharray=${f.kind.startsWith("shadow_") ? "3 3" : "none"} opacity="0.8"></line>
+            <circle cx=${f.x} cy=${g.yTemp(f.predicted_peak)} r="3.5" fill=${f.kind.startsWith("shadow_") ? "none" : FORECAST_COLOR}
               stroke=${FORECAST_COLOR} stroke-width="1.5"></circle>`
         )}
         ${hover !== null
@@ -602,8 +602,7 @@ class HeatwiseHistory extends LitElement {
             : ""}`
         : ""}
       ${forecasts.map(
-        (f) => html`<br />${f.kind === "shadow_cut" ? "Coupure simulée" : "Arrêt anticipé"} —
-          pic prévu ${formatNumber(f.predicted_peak, 1)} °C`
+        (f) => html`<br />${forecastLabel(f.kind)} ${formatNumber(f.predicted_peak, 1)} °C`
       )}
     `;
   }

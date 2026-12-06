@@ -11,8 +11,10 @@ visuelle (voyants du récepteur), cf. `research.md` de la spec 003
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 import logging
+import time
 
 import serialx
 
@@ -67,6 +69,18 @@ class RFPlayerQuotaExceeded(Exception):
         self.wait = wait
 
 
+@dataclass(frozen=True)
+class EmissionEvent:
+    """Émission effective d'un ordre de chauffe, ou son abandon (spec 017,
+    contracts/radio-emission.md). Instants en secondes epoch."""
+
+    transmitter_id: int
+    heating: bool
+    nature: str  # "order" | "resend" | "repeat" | "manual"
+    requested_at: float
+    at: float | None  # None = ordre abandonné sans avoir été émis
+
+
 class RFPlayerClient:
     """Connexion série asynchrone à un dongle RFPlayer.
 
@@ -92,7 +106,12 @@ class RFPlayerClient:
         self._status_read: asyncio.Task[QuotaStatus | None] | None = None
         # File unique : clé (identité, "heat" | "dissoc") -> (commande,
         # prioritaire). L'ordre d'insertion est l'ordre d'arrivée.
-        self._queue: dict[tuple[int, str], tuple[str, bool]] = {}
+        self._queue: dict[
+            tuple[int, str], tuple[str, bool, tuple[bool, str, float] | None]
+        ] = {}
+        # Spec 017 : appelé à chaque émission effective d'un ordre de chauffe
+        # ou à son abandon ; sans E/S, ses exceptions sont journalisées.
+        self.on_emission: Callable[[EmissionEvent], None] | None = None
         self._flush_task: asyncio.Task | None = None
         # Dernier ordre de chauffe émis par identité : un ordre identique
         # est un renvoi (non prioritaire), un ordre différent un changement.
@@ -273,8 +292,22 @@ class RFPlayerClient:
         status = await self.async_read_quota()
         return None if status is None else status.remaining_ms
 
+    def _emit(self, transmitter_id: int, meta: tuple[bool, str, float], at: float | None) -> None:
+        if self.on_emission is None:
+            return
+        heating, nature, requested_at = meta
+        try:
+            self.on_emission(EmissionEvent(transmitter_id, heating, nature, requested_at, at))
+        except Exception:  # noqa: BLE001 — l'historique ne bloque jamais la radio
+            _LOGGER.exception("Enregistrement d'une émission radio impossible")
+
     async def async_send_to(
-        self, transmitter_id: int, command: str, *, kind: str = "heat"
+        self,
+        transmitter_id: int,
+        command: str,
+        *,
+        kind: str = "heat",
+        meta: tuple[bool, str, float] | None = None,
     ) -> float:
         """Envoie une commande destinée à un radiateur en respectant le
         quota d'émission du dongle.
@@ -296,7 +329,9 @@ class RFPlayerClient:
         """
         if kind == "assoc":
             for key in [k for k in self._queue if k[0] == transmitter_id]:
-                del self._queue[key]
+                dropped = self._queue.pop(key)[2]
+                if dropped is not None:
+                    self._emit(transmitter_id, dropped, None)
             self._last_heat.pop(transmitter_id, None)
             remaining = await self.async_remaining_quota_ms()
             if remaining is not None and remaining < ASSOC_COST_MS:
@@ -309,15 +344,19 @@ class RFPlayerClient:
         if not self._queue:
             remaining = await self.async_remaining_quota_ms()
             if remaining is None or remaining >= ORDER_COST_MS:
-                await self._async_send_order(transmitter_id, command, kind)
+                await self._async_send_order(transmitter_id, command, kind, meta)
                 return 0.0
 
         key = (transmitter_id, kind)
         if key in self._queue:
-            _, was_priority = self._queue[key]
-            self._queue[key] = (command, priority or was_priority)
+            was_command, was_priority, was_meta = self._queue[key]
+            if was_meta is not None and was_command == command:
+                meta = was_meta  # même ordre : la première demande fait foi
+            elif was_meta is not None:
+                self._emit(transmitter_id, was_meta, None)
+            self._queue[key] = (command, priority or was_priority, meta)
         else:
-            self._queue[key] = (command, priority)
+            self._queue[key] = (command, priority, meta)
         _LOGGER.debug(
             "Commande en attente (quota d'émission du dongle) pour l'identité %s : %s",
             transmitter_id,
@@ -329,16 +368,24 @@ class RFPlayerClient:
         deficit = 0.0 if remaining is None else max(0.0, ORDER_COST_MS - remaining)
         return _refill_seconds(deficit + position * ORDER_COST_MS)
 
-    async def _async_send_order(self, transmitter_id: int, command: str, kind: str) -> None:
+    async def _async_send_order(
+        self,
+        transmitter_id: int,
+        command: str,
+        kind: str,
+        meta: tuple[bool, str, float] | None = None,
+    ) -> None:
         await self.async_send(command)
         if kind == "heat":
             self._last_heat[transmitter_id] = command
+        if meta is not None:
+            self._emit(transmitter_id, meta, time.time())
 
     def _next_key(self) -> tuple[int, str]:
         """Premier changement d'état qui n'a pas, devant lui, une commande
         du même radiateur ; à défaut, la plus ancienne commande."""
         seen: set[int] = set()
-        for key, (_, priority) in self._queue.items():
+        for key, (_, priority, _meta) in self._queue.items():
             if priority and key[0] not in seen:
                 return key
             seen.add(key[0])
@@ -351,10 +398,12 @@ class RFPlayerClient:
                 await asyncio.sleep(_refill_seconds(ORDER_COST_MS - remaining) + QUOTA_RETRY_MARGIN)
                 continue
             key = self._next_key()
-            command, _ = self._queue.pop(key)
+            command, _, meta = self._queue.pop(key)
             try:
-                await self._async_send_order(key[0], command, key[1])
+                await self._async_send_order(key[0], command, key[1], meta)
             except RFPlayerUnreachable:
+                if meta is not None:
+                    self._emit(key[0], meta, None)
                 _LOGGER.warning(
                     "Dongle injoignable : commande en attente non envoyée à "
                     "l'identité %s : %s",
@@ -379,11 +428,18 @@ class RFPlayerClient:
             transmitter_id, x2d_protocol.encode_dissoc(transmitter_id), kind="dissoc"
         )
 
-    async def async_set_heating(self, transmitter_id: int, *, heating: bool) -> float:
+    async def async_set_heating(
+        self, transmitter_id: int, *, heating: bool, nature: str = "order"
+    ) -> float:
         """Envoie l'ordre de marche/arrêt de la chauffe (FR-017). Renvoie
-        le délai estimé avant émission (0 si l'ordre est parti)."""
+        le délai estimé avant émission (0 si l'ordre est parti).
+
+        `nature` (spec 017) : « order » (changement d'état), « resend »
+        (renvoi périodique), « repeat » (répétition d'arrêt) ou « manual »."""
         return await self.async_send_to(
-            transmitter_id, x2d_protocol.encode_heat_order(transmitter_id, heating=heating)
+            transmitter_id,
+            x2d_protocol.encode_heat_order(transmitter_id, heating=heating),
+            meta=(heating, nature, time.time()),
         )
 
 

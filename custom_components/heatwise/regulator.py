@@ -44,6 +44,9 @@ from .const import (
     LATENT_HISTORY,
     MIN_OFF,
     MIN_ON,
+    PEAK_AIM,
+    PREHEAT_MAX,
+    PREHEAT_MIN_RISE,
     MISS_ABOVE,
     MISS_BELOW,
     MISSES_BEFORE_FALLBACK,
@@ -55,6 +58,8 @@ from .const import (
     MANUAL_SUSPENSION,
     REGULATION_RESEND,
     REGULATION_TICK,
+    STOP_REPEAT_DELAY,
+    STOP_REPEAT_GIVE_UP,
     SILENT_MAX,
     SILENT_MIN_OBSERVED,
     SILENT_TREND_MAX,
@@ -244,6 +249,35 @@ class PendingPeak:
     peak_at: datetime | None = None
 
 
+@dataclass(frozen=True)
+class Preheat:
+    """Préchauffage avant une hausse de consigne (spec 017, research R8) ;
+    `shadow` : calculé sans être appliqué (mode observation)."""
+
+    target: float
+    at: datetime
+    lead: timedelta
+    shadow: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "target": self.target,
+            "at": self.at.isoformat(),
+            "lead_min": round(self.lead.total_seconds() / 60),
+            "shadow": self.shadow,
+        }
+
+
+@dataclass(frozen=True)
+class Ahead:
+    """Entrées de la spec 017 calculées pour une décision."""
+
+    projected: float | None = None
+    target_ahead: float | None = None
+    peak_passed: bool = False
+    preheat: Preheat | None = None
+
+
 PEAK_DECLINE = 0.2
 PEAK_PLATEAU = timedelta(minutes=30)
 PEAK_WAIT = timedelta(minutes=180)
@@ -280,6 +314,21 @@ class RoomRegulation:
     # silencieuse.
     readings: list[tuple[datetime, float]] = field(default_factory=list)
     silent_value: float | None = None
+    # Spec 017 (research R11) : échéance de la répétition de l'ordre d'arrêt.
+    stop_repeat_at: datetime | None = None
+    # Spec 017 (data-model.md) : le modèle d'arrêt est utilisable, maximum
+    # mesuré depuis la coupure, température projetée, consigne qui pilote
+    # le radiateur, préchauffage en cours et hausse pour laquelle il a
+    # commencé, décisions fictives déjà notées.
+    anticipation_ready: bool = False
+    off_peak: float | None = None
+    off_peak_at: datetime | None = None
+    projected: float | None = None
+    regulation_target: float | None = None
+    preheat: Preheat | None = None
+    preheat_for: tuple[datetime, float] | None = None
+    preheat_recorded: datetime | None = None
+    shadow_start_recorded: bool = False
 
     def mode_dict(self) -> dict[str, Any]:
         return {
@@ -290,6 +339,11 @@ class RoomRegulation:
                 None if self.predicted_peak is None else round(self.predicted_peak, 1)
             ),
             "stored_peak": None if self.stored_peak is None else round(self.stored_peak, 1),
+            # Spec 017 : consigne de régulation quand elle diffère de la
+            # consigne planifiée, préchauffage, température projetée.
+            "regulation_target": self.regulation_target,
+            "preheat": None if self.preheat is None else self.preheat.as_dict(),
+            "projected": None if self.projected is None else round(self.projected, 1),
         }
 
     def as_dict(self) -> dict[str, Any]:
@@ -622,7 +676,7 @@ class Regulator:
             )
             try:
                 await radiators_module.async_apply_regulation(
-                    self.hass, self.client, radiator_id, heating=False
+                    self.hass, self.client, radiator_id, heating=False, nature="manual"
                 )
             except (RFPlayerUnreachable, radiators_module.RFPlayerNotConfiguredError):
                 _LOGGER.warning(
@@ -778,7 +832,7 @@ class Regulator:
                 continue
             try:
                 await radiators_module.async_apply_regulation(
-                    self.hass, self.client, radiator_id, heating=False
+                    self.hass, self.client, radiator_id, heating=False, nature="manual"
                 )
             except RFPlayerUnreachable:
                 _LOGGER.warning(
@@ -849,6 +903,7 @@ class Regulator:
         health, measured = self._silent_check(
             state, area.temperature_entity_id, health, measured, settings, now
         )
+        self._track_off_peak(state, health, measured, now)
         inputs = RoomInputs(
             now=now,
             room_id=room_id,
@@ -858,33 +913,43 @@ class Regulator:
             previous=state.decision,
         )
         policy = self._anticipation(room_id, state, inputs, health, now)
-        if state.predicted_peak is not None:
-            inputs = RoomInputs(
-                now=now,
-                room_id=room_id,
-                target=target.temperature,
-                measured=measured,
-                sensor=health,
-                previous=state.decision,
-                predicted_peak=state.predicted_peak,
-                heating_since=state.heating_since,
-                off_since=state.off_since,
-                stored_peak=state.stored_peak,
-            )
-        elif state.effective_mode == REGULATION_MODE_ANTICIPATED:
-            inputs = RoomInputs(
-                now=now,
-                room_id=room_id,
-                target=target.temperature,
-                measured=measured,
-                sensor=health,
-                previous=state.decision,
-                heating_since=state.heating_since,
-                off_since=state.off_since,
-                stored_peak=state.stored_peak,
-            )
+        ahead = self._ahead(
+            room_id, state, room_schedule, settings, target.temperature, health, measured, now
+        )
+        applied = state.effective_mode == REGULATION_MODE_ANTICIPATED
+        # Consigne de régulation : celle du créneau à venir pendant un
+        # préchauffage appliqué ; la consigne planifiée ne change pas (FR-014).
+        regulation_target = target.temperature
+        target_ahead = ahead.target_ahead if applied else None
+        if applied and ahead.preheat is not None:
+            regulation_target = ahead.preheat.target
+            # La consigne planifiée à la fin du retard est encore celle
+            # d'avant le créneau : elle ne doit pas retenir le préchauffage.
+            target_ahead = None
+        state.regulation_target = (
+            regulation_target if regulation_target != target.temperature else None
+        )
+        state.preheat = ahead.preheat
+        state.projected = ahead.projected
+        timed = state.predicted_peak is not None or applied
+        inputs = RoomInputs(
+            now=now,
+            room_id=room_id,
+            target=regulation_target,
+            measured=measured,
+            sensor=health,
+            previous=state.decision,
+            predicted_peak=state.predicted_peak,
+            heating_since=state.heating_since if timed else None,
+            off_since=state.off_since if timed else None,
+            stored_peak=state.stored_peak if timed else None,
+            projected=ahead.projected if applied else None,
+            target_ahead=target_ahead,
+            peak_passed=ahead.peak_passed,
+        )
         decision = regulation.decide(inputs, policy)
         self._after_decision(room_id, state, inputs, decision, now)
+        self._record_ahead(room_id, state, inputs, ahead, decision, now)
 
         if decision.reason == Reason.NO_SENSOR:
             # Pièce non régulée (FR-002 de la spec 008) : jamais de chauffe
@@ -1012,10 +1077,186 @@ class Regulator:
         if heating:
             state.heating_since = now
             state.shadow_recorded = False
+            state.shadow_start_recorded = False
             if state.pending_peak is not None and state.pending_peak.peak is None:
                 state.pending_peak = None  # reprise avant le pic : non jugé
         else:
             state.off_since = now
+        state.off_peak = state.off_peak_at = None
+
+    # --- Pilotage anticipé (spec 017) ---
+
+    def _track_off_peak(
+        self,
+        state: RoomRegulation,
+        health: SensorHealth,
+        measured: float | None,
+        now: datetime,
+    ) -> None:
+        """Maximum mesuré depuis la dernière coupure (research R6)."""
+        if state.last_heating:
+            state.off_peak = state.off_peak_at = None
+            return
+        if health != SensorHealth.OK or measured is None:
+            return
+        if state.off_peak is None or measured > state.off_peak:
+            state.off_peak, state.off_peak_at = measured, now
+
+    def _peak_passed(
+        self, state: RoomRegulation, measured: float, delay: timedelta, now: datetime
+    ) -> bool:
+        """Vrai quand la chaleur de la dernière chauffe est arrivée : la
+        température a baissé de `PEAK_DECLINE` sous son maximum, ou ce
+        maximum date de `PEAK_PLATEAU`. Jamais avant un retard complet
+        après la coupure : jusque-là, la baisse de la sonde ne dit rien de
+        la chaleur encore en route."""
+        since = state.off_since or self.started_at
+        if now - since >= PEAK_WAIT:
+            return True
+        if now - since < delay or state.off_peak is None or state.off_peak_at is None:
+            return False
+        return (
+            measured <= state.off_peak - PEAK_DECLINE
+            or now - state.off_peak_at >= PEAK_PLATEAU
+        )
+
+    def planned_rise(
+        self,
+        room_id: str,
+        room_schedule: dict[str, Any],
+        settings: dict[str, Any],
+        now: datetime,
+    ) -> tuple[datetime, float] | None:
+        """Prochaine hausse prévue de la consigne planifiée dans
+        `PREHEAT_MAX` (research R8) : début de créneau, ou retour au
+        programme à l'échéance d'une consigne temporaire. Une consigne
+        temporaire active au-delà de l'horizon masque les créneaux."""
+        state = self._rooms.get(room_id)
+        temporary = state.temporary_target if state is not None else None
+        if temporary is not None and not settings["vacation_mode"] and now < temporary.until:
+            if temporary.until - now > PREHEAT_MAX:
+                return None
+            until = dt_util.as_local(temporary.until)  # heure murale du programme
+            after = schedule_target(room_schedule, settings, until).temperature
+            return (until, after) if after > temporary.temperature else None
+        return schedule_module.next_rise(room_schedule, settings, now, PREHEAT_MAX)
+
+    def _ahead(
+        self,
+        room_id: str,
+        state: RoomRegulation,
+        room_schedule: dict[str, Any],
+        settings: dict[str, Any],
+        target: float,
+        health: SensorHealth,
+        measured: float | None,
+        now: datetime,
+    ) -> Ahead:
+        """Projection, consigne à la fin du retard et préchauffage. Rien
+        si le modèle d'arrêt n'est pas utilisable (FR-017) ; toute erreur
+        laisse la pièce sur les règles de la spec 016."""
+        if not state.anticipation_ready or health != SensorHealth.OK or measured is None:
+            state.preheat_for = None
+            return Ahead()
+        try:
+            from .thermal_learner import get_thermal_learner
+
+            learner = get_thermal_learner(self.hass)
+            model = learner.model(room_id) if learner is not None else None
+            delay = getattr(model, "start_delay", None)
+            ramp = getattr(model, "ramp_rate", None)
+            if delay is None or not delay.ready:
+                state.preheat_for = None
+                return Ahead()
+            lag = timedelta(minutes=delay.value)
+            ts = now.timestamp()
+            slope = thermal.cooling_slope([(t.timestamp(), v) for t, v in state.readings], ts)
+            projected = None if slope is None else measured + slope * lag.total_seconds()
+            target_ahead = self.effective_target(
+                room_id, room_schedule, settings, now + lag
+            ).temperature
+            peak_passed = self._peak_passed(state, measured, lag, now)
+
+            preheat = None
+            rise = self.planned_rise(room_id, room_schedule, settings, now)
+            if (
+                rise is not None
+                and ramp is not None
+                and ramp.ready
+                and rise[1] - target >= PREHEAT_MIN_RISE
+            ):
+                lead = timedelta(
+                    seconds=thermal.lead_time(delay.value, ramp.value, measured, rise[1])
+                )
+                # Une fois commencé pour cette hausse, le préchauffage se
+                # poursuit jusqu'au créneau (pas d'aller-retour si la pièce
+                # monte plus vite que prévu).
+                if state.preheat_for == rise or rise[0] - now <= lead:
+                    state.preheat_for = rise
+                    preheat = Preheat(
+                        rise[1],
+                        rise[0],
+                        lead,
+                        shadow=state.effective_mode != REGULATION_MODE_ANTICIPATED,
+                    )
+            if preheat is None:
+                state.preheat_for = None
+            return Ahead(projected, target_ahead, peak_passed, preheat)
+        except Exception:  # noqa: BLE001 — repli sur les règles de la spec 016
+            _LOGGER.exception("Pilotage anticipé indisponible pour %s", room_id)
+            state.preheat_for = None
+            return Ahead()
+
+    def _record_ahead(
+        self,
+        room_id: str,
+        state: RoomRegulation,
+        inputs: RoomInputs,
+        ahead: Ahead,
+        decision: Decision,
+        now: datetime,
+    ) -> None:
+        """Note dans l'historique les relances et préchauffages, appliqués
+        ou fictifs (FR-014, FR-018), une fois chacun."""
+        applied = state.effective_mode == REGULATION_MODE_ANTICIPATED
+        if ahead.preheat is not None and state.preheat_recorded != ahead.preheat.at:
+            state.preheat_recorded = ahead.preheat.at
+            self._record_forecast(
+                room_id,
+                now,
+                "preheat" if applied else "shadow_preheat",
+                ahead.preheat.target,
+                state,
+            )
+        if applied:
+            if decision.reason == Reason.ANTICIPATED_START and ahead.projected is not None:
+                self._record_forecast(room_id, now, "anticipated_start", ahead.projected, state)
+            return
+        if (
+            state.effective_mode != REGULATION_MODE_OBSERVE
+            or inputs.sensor != SensorHealth.OK
+            or state.last_heating
+            or state.shadow_start_recorded
+            or ahead.projected is None
+        ):
+            return
+        shadow = AnticipatedPolicy(min_on=MIN_ON, min_off=MIN_OFF, peak_aim=PEAK_AIM).decide(
+            RoomInputs(
+                now=now,
+                room_id=room_id,
+                target=inputs.target,
+                measured=inputs.measured,
+                sensor=inputs.sensor,
+                previous=regulation.OFF,
+                off_since=state.off_since,
+                projected=ahead.projected,
+                target_ahead=ahead.target_ahead,
+                peak_passed=ahead.peak_passed,
+            )
+        )
+        if shadow.reason == Reason.ANTICIPATED_START:
+            state.shadow_start_recorded = True
+            self._record_forecast(room_id, now, "shadow_start", ahead.projected, state)
 
     def _latent(self, room_id: str, state: RoomRegulation, now: datetime, tau: int) -> float | None:
         from .thermal_learner import get_thermal_learner
@@ -1045,6 +1286,7 @@ class Regulator:
         state.predicted_peak = None
         state.stored_peak = None
         state.charge = None
+        state.anticipation_ready = False
         if requested == REGULATION_MODE_CLASSIC:
             state.effective_mode, state.fallback_reason = REGULATION_MODE_CLASSIC, None
             state.misses = 0
@@ -1078,6 +1320,7 @@ class Regulator:
             state.predicted_peak = None
             state.stored_peak = None
             reason = "error"
+        state.anticipation_ready = reason is None
         if reason is not None or requested != REGULATION_MODE_ANTICIPATED:
             state.stored_peak = None  # ne sert qu'à la règle anticipée
         if requested == REGULATION_MODE_OBSERVE:
@@ -1085,7 +1328,7 @@ class Regulator:
             return self.policy
         if reason is None:
             state.effective_mode, state.fallback_reason = REGULATION_MODE_ANTICIPATED, None
-            return AnticipatedPolicy(min_on=MIN_ON, min_off=MIN_OFF)
+            return AnticipatedPolicy(min_on=MIN_ON, min_off=MIN_OFF, peak_aim=PEAK_AIM)
         state.effective_mode, state.fallback_reason = REGULATION_MODE_CLASSIC, reason
         return self.policy
 
@@ -1147,7 +1390,7 @@ class Regulator:
             return
         # Observation ou repli : la coupure anticipée est simulée.
         if not state.shadow_recorded:
-            shadow = AnticipatedPolicy(min_on=MIN_ON, min_off=MIN_OFF).decide(
+            shadow = AnticipatedPolicy(min_on=MIN_ON, min_off=MIN_OFF, peak_aim=PEAK_AIM).decide(
                 RoomInputs(
                     now=now,
                     room_id=room_id,
@@ -1205,6 +1448,7 @@ class Regulator:
         """Émet l'ordre vers chaque radiateur qui en a besoin (FR-012,
         FR-013). Retourne vrai si le dongle a été injoignable (FR-014)."""
         unreachable = False
+        stopped = False
         for radiator in room_radiators:
             radiator_id = radiator["radiator_id"]
             last = state.last_sent.get(radiator_id)
@@ -1216,9 +1460,14 @@ class Regulator:
             )
             if not due:
                 continue
+            changing = radiator["heating"] != heating
             try:
                 await radiators_module.async_apply_regulation(
-                    self.hass, self.client, radiator_id, heating=heating
+                    self.hass,
+                    self.client,
+                    radiator_id,
+                    heating=heating,
+                    nature="order" if changing else "resend",
                 )
             except RFPlayerUnreachable:
                 unreachable = True
@@ -1230,7 +1479,51 @@ class Regulator:
                 )
             else:
                 state.last_sent[radiator_id] = now
+                stopped = stopped or (changing and not heating)
+        await self._async_repeat_stop(state, room_radiators, heating, stopped, now)
         return unreachable
+
+    async def _async_repeat_stop(
+        self,
+        state: RoomRegulation,
+        room_radiators: list[dict[str, Any]],
+        heating: bool,
+        stopped: bool,
+        now: datetime,
+    ) -> None:
+        """Renvoie l'ordre d'arrêt une fois, `STOP_REPEAT_DELAY` après une
+        coupure (spec 017, FR-021) : un arrêt perdu ne laisse plus chauffer
+        jusqu'au renvoi périodique. Abandonné si la pièce est relancée ou
+        si la file d'envoi reste occupée au-delà de `STOP_REPEAT_GIVE_UP`."""
+        if heating:
+            state.stop_repeat_at = None
+            return
+        if stopped:
+            state.stop_repeat_at = now + STOP_REPEAT_DELAY
+            return
+        due = state.stop_repeat_at
+        if due is None or now < due:
+            return
+        if now - due > STOP_REPEAT_GIVE_UP - STOP_REPEAT_DELAY:
+            state.stop_repeat_at = None
+            return
+        if self.client is None or self.client.pending_orders:
+            return  # file occupée : nouvel essai au passage suivant
+        state.stop_repeat_at = None
+        for radiator in room_radiators:
+            try:
+                await radiators_module.async_apply_regulation(
+                    self.hass,
+                    self.client,
+                    radiator["radiator_id"],
+                    heating=False,
+                    nature="repeat",
+                )
+            except RFPlayerUnreachable:
+                _LOGGER.warning(
+                    "Dongle injoignable : arrêt non répété au radiateur %s",
+                    radiator["radiator_id"],
+                )
 
     async def _async_resend_manual(
         self,
@@ -1255,7 +1548,7 @@ class Regulator:
             )
             try:
                 await radiators_module.async_apply_regulation(
-                    self.hass, self.client, radiator_id, heating=heating
+                    self.hass, self.client, radiator_id, heating=heating, nature="manual"
                 )
             except RFPlayerUnreachable:
                 state.last_sent.pop(radiator_id, None)
