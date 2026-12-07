@@ -200,10 +200,14 @@ class HeatwisePanel extends LitElement {
       --hw-accent-soft: rgba(11, 132, 196, 0.1);
       --hw-accent-border: rgba(11, 132, 196, 0.35);
       background: var(--hw-bg);
+      /* 100vh dépasse la zone visible sur iPhone (barres du navigateur) :
+         le bas du panneau devenait inatteignable. 100dvh suit la zone visible. */
       height: 100vh;
+      height: 100dvh;
       overflow-y: auto;
       box-sizing: border-box;
       padding: 28px 32px;
+      padding-bottom: calc(28px + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
       font-family: var(--paper-font-body1_-_font-family, inherit);
     }
 
@@ -366,6 +370,17 @@ class HeatwisePanel extends LitElement {
       display: flex;
       flex-direction: column;
       gap: 16px;
+      /* Fenêtre plus haute que l'écran (paramètres d'une pièce sur
+         téléphone) : elle défile au lieu de déborder hors d'atteinte.
+         80px = 2 × 24px de marge intérieure + 2 × 16px autour. */
+      max-height: calc(100vh - 80px);
+      max-height: calc(100dvh - 80px);
+      overflow-y: auto;
+      overscroll-behavior: contain;
+    }
+
+    .dialog > * {
+      flex-shrink: 0;
     }
 
     .dialog h2 {
@@ -870,6 +885,7 @@ class HeatwisePanel extends LitElement {
     @media (max-width: 600px) {
       :host {
         padding: 16px;
+        padding-bottom: calc(16px + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
       }
 
       .hw-header .header-actions {
@@ -940,6 +956,7 @@ class HeatwisePanel extends LitElement {
       width: min(440px, calc(100vw - 32px));
       box-sizing: border-box;
       max-height: calc(100vh - 32px);
+      max-height: calc(100dvh - 32px);
       overflow-y: auto;
     }
 

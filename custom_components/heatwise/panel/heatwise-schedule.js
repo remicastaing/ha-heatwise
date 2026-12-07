@@ -393,6 +393,7 @@ class HeatwiseSchedule extends LitElement {
       width: 360px;
       max-width: calc(100vw - 32px);
       max-height: calc(100vh - 32px);
+      max-height: calc(100dvh - 32px);
       overflow: auto;
       background: var(--hw-card);
       border-radius: 16px;
