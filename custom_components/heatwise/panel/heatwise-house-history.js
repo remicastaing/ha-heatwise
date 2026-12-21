@@ -81,6 +81,22 @@ class HeatwiseHouseHistory extends LitElement {
       font-size: 13px;
       cursor: pointer;
     }
+    /* Écran tactile : cibles d'au moins 40 px pour le doigt. */
+    @media (pointer: coarse) {
+      .icon-button {
+        width: 40px;
+        height: 40px;
+      }
+      .periods button {
+        min-height: 40px;
+        padding: 6px 16px;
+      }
+      input[type="checkbox"] {
+        width: 22px;
+        height: 22px;
+      }
+    }
+
     .periods button + button {
       border-left: 1px solid var(--hw-border);
     }

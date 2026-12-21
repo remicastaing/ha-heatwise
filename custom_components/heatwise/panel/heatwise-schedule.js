@@ -283,13 +283,30 @@ class HeatwiseSchedule extends LitElement {
     }
 
     .narrow .schedule-body {
-      grid-template-columns: 44px repeat(7, minmax(96px, 1fr));
-      width: max-content;
-      min-width: 100%;
+      /* Téléphone : colonnes resserrées (quatre jours visibles) et grille
+         haute de 40 px par heure, que l'on fait défiler dans les deux sens. */
+      grid-template-columns: 44px repeat(7, minmax(0, 1fr));
+      width: 100%;
+      min-width: 562px; /* 44 px d'heures + 7 jours de 74 px */
+      height: auto;
+      min-height: 1004px;
+    }
+
+    .hours-column,
+    .day-column {
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Zone des 24 h, sous l'en-tête du jour : les plages s'y placent en
+       pourcentage, minuit n'est plus caché derrière l'en-tête. */
+    .day-track {
+      position: relative;
+      flex: 1;
+      min-height: 0;
     }
 
     .hours-column {
-      position: relative;
       border-right: 1px solid var(--hw-border);
       position: sticky;
       left: 0;
@@ -308,7 +325,9 @@ class HeatwiseSchedule extends LitElement {
     .day-column {
       position: relative;
       border-right: 1px solid var(--hw-border);
-      touch-action: pan-y;
+      /* Les deux sens : avec pan-y seul, la grille plus large que l'écran ne
+         pouvait pas glisser vers les jours suivants sur téléphone. */
+      touch-action: pan-x pan-y;
     }
 
     .day-column.today {
@@ -320,7 +339,10 @@ class HeatwiseSchedule extends LitElement {
       top: 0;
       background: var(--hw-card);
       border-bottom: 1px solid var(--hw-border);
-      padding: 6px 4px;
+      box-sizing: border-box;
+      flex-shrink: 0;
+      height: 36px;
+      padding: 0 4px;
       font-size: 12px;
       font-weight: 600;
       text-align: center;
@@ -367,6 +389,31 @@ class HeatwiseSchedule extends LitElement {
       overflow: hidden;
       cursor: pointer;
       box-sizing: border-box;
+    }
+
+    /* Écran tactile : cibles d'au moins 40 px pour le doigt. */
+    @media (pointer: coarse) {
+      .icon-button {
+        width: 40px;
+        height: 40px;
+      }
+      .tab {
+        min-height: 40px;
+      }
+      .day-header {
+        height: 44px;
+        gap: 0;
+      }
+      .copy-day-button {
+        width: 32px;
+        height: 40px;
+      }
+      .menu {
+        top: 44px;
+      }
+      .menu button {
+        padding: 14px;
+      }
     }
 
     .selection-preview {
@@ -527,6 +574,7 @@ class HeatwiseSchedule extends LitElement {
     this._menuOpen = false;
     this._now = new Date();
     this._pointerState = null;
+    this._scrolledToNow = false;
     this._minuteTimer = null;
     this._unsubEvents = null;
   }
@@ -585,8 +633,28 @@ class HeatwiseSchedule extends LitElement {
         });
     }
     if (changedProps.has("roomId") && this.roomId) {
+      this._scrolledToNow = false;
       this._loadSchedule();
     }
+    if (this.narrow && this._schedule && !this._scrolledToNow) {
+      this._scrollToNow();
+    }
+  }
+
+  // Téléphone : la grille déborde dans les deux sens ; à l'ouverture, on
+  // l'amène sur le jour et l'heure en cours.
+  _scrollToNow() {
+    const wrapper = this.shadowRoot.querySelector(".schedule-wrapper");
+    const column = this.shadowRoot.querySelector(
+      `.day-column[data-day="${this._active.weekday}"]`
+    );
+    if (!wrapper || !column) return;
+    this._scrolledToNow = true;
+    const track = column.querySelector(".day-track");
+    const hours = this.shadowRoot.querySelector(".hours-column");
+    const nowY = (this._active.minute / DAY_MINUTES) * track.offsetHeight;
+    wrapper.scrollTop = Math.max(0, nowY - wrapper.clientHeight / 3);
+    wrapper.scrollLeft = Math.max(0, column.offsetLeft - hours.offsetWidth);
   }
 
   async _loadSchedule() {
@@ -655,7 +723,7 @@ class HeatwiseSchedule extends LitElement {
     const col = el && el.closest(".day-column");
     if (!col) return null;
     const day = Number(col.dataset.day);
-    const rect = col.getBoundingClientRect();
+    const rect = col.querySelector(".day-track").getBoundingClientRect();
     const fraction = Math.min(1, Math.max(0, (y - rect.top) / rect.height));
     const minute = Math.min(DAY_MINUTES, Math.round((fraction * DAY_MINUTES) / SLOT_STEP) * SLOT_STEP);
     return { day, minute };
@@ -1194,9 +1262,11 @@ class HeatwiseSchedule extends LitElement {
         >
           <div class="hours-column">
             <div class="day-header"></div>
-            ${Array.from({ length: 25 }, (_, h) => h).map(
-              (h) => html`<span class="hour-label" style="top: ${(h / 24) * 100}%">${h}h</span>`
-            )}
+            <div class="day-track">
+              ${Array.from({ length: 25 }, (_, h) => h).map(
+                (h) => html`<span class="hour-label" style="top: ${(h / 24) * 100}%">${h}h</span>`
+              )}
+            </div>
           </div>
           ${DAY_ORDER.map((day) => this._renderDayColumn(day, week))}
         </div>
@@ -1245,7 +1315,7 @@ class HeatwiseSchedule extends LitElement {
     return html`
       <div class="day-column ${isToday ? "today" : ""}" data-day=${day}>
         <div class="day-header ${isToday ? "today" : ""}">
-          <span>${DAY_LABELS[day]}</span>
+          <span>${this.narrow ? `${DAY_LABELS[day].slice(0, 3)}.` : DAY_LABELS[day]}</span>
           <button
             class="icon-button copy-day-button"
             aria-label="Copier ce jour"
@@ -1258,6 +1328,7 @@ class HeatwiseSchedule extends LitElement {
             <ha-icon icon="mdi:content-copy"></ha-icon>
           </button>
         </div>
+        <div class="day-track">
         ${Array.from({ length: 24 }, (_, h) => h).map(
           (h) => html`<div class="hour-line" style="top: ${(h / 24) * 100}%"></div>`
         )}
@@ -1277,6 +1348,7 @@ class HeatwiseSchedule extends LitElement {
               100}%"
             ></div>`
           : ""}
+        </div>
       </div>
     `;
   }

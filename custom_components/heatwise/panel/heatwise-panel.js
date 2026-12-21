@@ -332,6 +332,24 @@ class HeatwisePanel extends LitElement {
       --mdc-icon-size: 16px;
     }
 
+    /* Écran tactile : cibles d'au moins 40 px pour le doigt. */
+    @media (pointer: coarse) {
+      .icon-button,
+      .view-toggle-button {
+        width: 40px;
+        height: 40px;
+        --mdc-icon-size: 20px;
+      }
+      .toolbar-button,
+      .heat-button,
+      .radio-chip {
+        min-height: 40px;
+      }
+      .target-temperature {
+        min-height: 36px;
+      }
+    }
+
     .view-toggle-button.active {
       background: var(--hw-accent-soft);
       color: var(--hw-accent);
