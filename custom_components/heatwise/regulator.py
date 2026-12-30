@@ -1525,6 +1525,45 @@ class Regulator:
                     radiator["radiator_id"],
                 )
 
+    async def async_retry_order(
+        self, room_id: str, heating: bool, radiator_ids: list[str]
+    ) -> bool:
+        """Renvoie un ordre que le compteur dit non suivi (spec 018, FR-011,
+        FR-012) aux radiateurs donnés dont c'est toujours l'ordre courant.
+        Une marche n'est renvoyée que si elle est encore bornée (même règle
+        que `_async_resend_manual`). Vrai si un ordre au moins a été remis."""
+        async with self._lock:
+            state = self._rooms.get(room_id)
+            area = ar.async_get(self.hass).async_get_area(room_id)
+            if self.client is None or state is None or area is None:
+                return False
+            regulated = area.temperature_entity_id is not None
+            now = dt_util.now()
+            sent = False
+            for radiator in await radiators_module.async_list_radiators(self.hass, room_id):
+                radiator_id = radiator["radiator_id"]
+                if radiator_id not in radiator_ids or radiator["heating"] != heating:
+                    continue
+                if heating and not (
+                    regulated or radiators_module.has_auto_off(self.hass, radiator_id)
+                ):
+                    continue
+                try:
+                    await radiators_module.async_apply_regulation(
+                        self.hass, self.client, radiator_id, heating=heating, nature="retry"
+                    )
+                except RFPlayerUnreachable:
+                    _LOGGER.warning(
+                        "Dongle injoignable : ordre non suivi non renvoyé au radiateur %s",
+                        radiator_id,
+                    )
+                else:
+                    state.last_sent[radiator_id] = now
+                    sent = True
+            if sent and not heating:
+                state.stop_repeat_at = None  # le renvoi tient lieu de répétition
+            return sent
+
     async def _async_resend_manual(
         self,
         state: RoomRegulation,

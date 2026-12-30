@@ -50,6 +50,7 @@ from .history import (
     is_boundary,
 )
 from .history_store import HistoryStore
+from .order_check import OrderCheckRow
 from .regulation import SensorHealth
 from .rfplayer_client import EmissionEvent
 from .regulator import (
@@ -395,7 +396,7 @@ class HistoryRecorder:
         try:
             await self.hass.async_add_executor_job(_write)
         except Exception:  # noqa: BLE001
-            _LOGGER.exception("Écriture de l'historique d'arrêt anticipé impossible")
+            _LOGGER.exception("Écriture de l'historique de la pièce impossible")
 
     async def async_record_regulation_mode(
         self, room_id: str, ts: int, requested: str, effective: str, reason: str | None
@@ -445,6 +446,32 @@ class HistoryRecorder:
             )
         except Exception:  # noqa: BLE001
             _LOGGER.exception("Écriture d'une émission radio impossible")
+
+    # --- Ordres vérifiés au compteur (spec 018) ---
+
+    async def async_record_order_check(self, room_id: str, row: OrderCheckRow) -> None:
+        await self._async_write_room(
+            room_id, row.at, lambda store, series: store.write_order_check(series, row)
+        )
+
+    async def async_order_checks(self, room_id: str, since: int) -> list[OrderCheckRow]:
+        """Verdicts d'une pièce depuis `since` ; vide si l'historique est
+        indisponible (affichage seulement)."""
+        store = self._store
+        area = ar.async_get(self.hass).async_get_area(room_id)
+        if store is None or area is None:
+            return []
+        end = int(dt_util.utcnow().timestamp()) + 1
+
+        def _read() -> list[OrderCheckRow]:
+            series = store.find_active_series(room_id, _created(area))
+            return [] if series is None else store.read_order_checks(series, since, end)
+
+        try:
+            return await self.hass.async_add_executor_job(_read)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Lecture des ordres vérifiés impossible")
+            return []
 
     # --- Pièces supprimées (research R4) ---
 

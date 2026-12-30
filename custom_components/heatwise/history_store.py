@@ -15,10 +15,12 @@ from pathlib import Path
 import sqlite3
 import threading
 
+from .heater_estimate import PowerStep
 from .history import MeasurementPoint, RegulationState
+from .order_check import FAILURES, OrderCheckRow
 from .thermal import CycleInputs, Emission, RegulationRow
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS series (
@@ -81,6 +83,33 @@ CREATE TABLE IF NOT EXISTS emission (
     heating INTEGER NOT NULL,
     nature TEXT NOT NULL,
     PRIMARY KEY (radiator_id, requested_at, nature)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS order_check (
+    series_id INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    attempt INTEGER NOT NULL,
+    heating INTEGER NOT NULL,
+    radiators TEXT NOT NULL,
+    expected INTEGER NOT NULL,
+    measured INTEGER,
+    result TEXT NOT NULL,
+    reason TEXT,
+    PRIMARY KEY (series_id, at, attempt)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS energy_source (
+    id INTEGER PRIMARY KEY,
+    entity_id TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS energy_index (
+    source_id INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    wh INTEGER NOT NULL,
+    PRIMARY KEY (source_id, at)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS power_step (
+    at INTEGER PRIMARY KEY,
+    before INTEGER NOT NULL,
+    after INTEGER NOT NULL
 ) WITHOUT ROWID;
 """
 
@@ -423,6 +452,120 @@ class HistoryStore:
             rows = self._conn.execute(query + " ORDER BY requested_at", params).fetchall()
         return [(r, q, a, bool(h), n) for r, q, a, h, n in rows]
 
+    # --- Ordres vérifiés au compteur (spec 018, research R7) ---
+
+    def write_order_check(self, series_id: int, row: OrderCheckRow) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO order_check VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    series_id,
+                    row.at,
+                    row.attempt,
+                    int(row.heating),
+                    ",".join(row.radiators),
+                    row.expected,
+                    row.measured,
+                    row.result,
+                    row.reason,
+                ),
+            )
+
+    def read_order_checks(self, series_id: int, start: int, end: int) -> list[OrderCheckRow]:
+        """Verdicts de `[start, end)`, par instant croissant."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT at, attempt, heating, radiators, expected, measured, result, reason"
+                " FROM order_check WHERE series_id = ? AND at >= ? AND at < ?"
+                " ORDER BY at, attempt",
+                (series_id, start, end),
+            ).fetchall()
+        return [
+            OrderCheckRow(at, attempt, bool(heating), tuple(ids.split(",")), *rest)
+            for at, attempt, heating, ids, *rest in rows
+        ]
+
+    # --- Consommation (spec 019) ---
+
+    def write_energy_index(self, at: int, values: dict[str, float]) -> None:
+        """Index cumulés (Wh) relevés au même instant, par capteur."""
+        with self._lock, self._conn:
+            for entity_id, wh in values.items():
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO energy_source (entity_id) VALUES (?)", (entity_id,)
+                )
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO energy_index"
+                    " SELECT id, ?, ? FROM energy_source WHERE entity_id = ?",
+                    (at, round(wh), entity_id),
+                )
+
+    def read_energy_index(self, entity_id: str, start: int, end: int) -> list[tuple[int, int]]:
+        """Relevés `(instant, Wh)` de `[start, end]`, avec le dernier d'avant
+        et le premier d'après pour encadrer la période."""
+        with self._lock:
+            source = self._conn.execute(
+                "SELECT id FROM energy_source WHERE entity_id = ?", (entity_id,)
+            ).fetchone()
+            if source is None:
+                return []
+            query = "SELECT at, wh FROM energy_index WHERE source_id = ? AND "
+            before = self._conn.execute(
+                query + "at < ? ORDER BY at DESC LIMIT 1", (*source, start)
+            ).fetchall()
+            inside = self._conn.execute(
+                query + "at >= ? AND at <= ? ORDER BY at", (*source, start, end)
+            ).fetchall()
+            after = self._conn.execute(
+                query + "at > ? ORDER BY at LIMIT 1", (*source, end)
+            ).fetchall()
+        return before + inside + after
+
+    def first_energy_index(self, entity_ids: Sequence[str]) -> int | None:
+        """Instant du plus ancien relevé des capteurs donnés."""
+        with self._lock:
+            firsts = [
+                self._conn.execute(
+                    "SELECT MIN(at) FROM energy_index WHERE source_id ="
+                    " (SELECT id FROM energy_source WHERE entity_id = ?)",
+                    (entity_id,),
+                ).fetchone()[0]
+                for entity_id in entity_ids
+            ]
+        return min((at for at in firsts if at is not None), default=None)
+
+    def write_power_step(self, step: PowerStep) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO power_step VALUES (?, ?, ?)",
+                tuple(round(value) for value in step),
+            )
+
+    def read_power_steps(self, start: int, end: int) -> list[PowerStep]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT at, before, after FROM power_step"
+                " WHERE at >= ? AND at < ? ORDER BY at",
+                (start, end),
+            ).fetchall()
+        return [PowerStep(*row) for row in rows]
+
+    def read_temperatures(
+        self, series_id: int | None, start: int, end: int
+    ) -> list[tuple[int, int, float]]:
+        """`(début, durée, °C)` d'une pièce, ou de l'extérieur (`None`)."""
+        if series_id is None:
+            query, params = "SELECT start, duration, temperature FROM outdoor WHERE", ()
+        else:
+            query = "SELECT start, duration, temperature FROM measurements WHERE series_id = ? AND"
+            params = (series_id,)
+        with self._lock:
+            rows = self._conn.execute(
+                query + " start >= ? AND start < ? AND temperature IS NOT NULL ORDER BY start",
+                (*params, start, end),
+            ).fetchall()
+        return [(at, duration, value / 100) for at, duration, value in rows]
+
     def read_cycle_inputs(
         self,
         series_id: int,
@@ -458,5 +601,10 @@ class HistoryStore:
                 for _, requested, at, heating, _ in self.read_emissions(
                     radiator_ids, start, end, nature="order"
                 )
+            ],
+            unfollowed=[
+                (row.at, row.heating)
+                for row in self.read_order_checks(series_id, start, end)
+                if row.attempt == 1 and row.result in FAILURES
             ],
         )

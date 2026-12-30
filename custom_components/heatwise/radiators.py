@@ -23,7 +23,12 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import Store
 
-from .const import DOMAIN, SIGNAL_RADIATORS_CHANGED
+from .const import (
+    DOMAIN,
+    RADIATOR_POWER_MAX,
+    RADIATOR_POWER_MIN,
+    SIGNAL_RADIATORS_CHANGED,
+)
 from .rfplayer_client import RFPlayerClient, RFPlayerUnreachable
 
 _LOGGER = logging.getLogger(__name__)
@@ -71,6 +76,10 @@ class InvalidRadiatorNameError(Exception):
 
 class RadiatorNameAlreadyUsedError(Exception):
     """Nom déjà utilisé par un autre radiateur Heatwise (FR-010)."""
+
+
+class InvalidRadiatorPowerError(Exception):
+    """Puissance nominale non entière ou hors bornes (spec 018)."""
 
 
 class TransmitterIdAlreadyUsedError(Exception):
@@ -141,7 +150,36 @@ def _assemble(entry: dict[str, Any]) -> dict[str, Any]:
         "name": entry["name"],
         "room_id": entry["room_id"],
         "heating": entry["heating"],
+        # Spec 018 : puissance nominale, facultative.
+        "power_w": entry.get("power_w"),
     }
+
+
+async def async_set_radiator_power(
+    hass: HomeAssistant, radiator_id: str, power_w: int | None
+) -> dict[str, Any]:
+    """Enregistre la puissance nominale d'un radiateur (spec 018, FR-002),
+    ou l'efface (`None`). Sans effet sur la chauffe."""
+    if power_w is not None and (
+        not isinstance(power_w, int)
+        or isinstance(power_w, bool)
+        or not RADIATOR_POWER_MIN <= power_w <= RADIATOR_POWER_MAX
+    ):
+        raise InvalidRadiatorPowerError(
+            "La puissance doit être un nombre entier entre "
+            f"{RADIATOR_POWER_MIN} et {RADIATOR_POWER_MAX} W."
+        )
+    data = await _async_load(hass)
+    for entry in data["radiators"]:
+        if str(entry["transmitter_id"]) == radiator_id:
+            if power_w is None:
+                entry.pop("power_w", None)
+            else:
+                entry["power_w"] = power_w
+            await _store(hass).async_save(data)
+            async_dispatcher_send(hass, SIGNAL_RADIATORS_CHANGED)
+            return _assemble(entry)
+    raise RadiatorNotFoundError(radiator_id)
 
 
 async def async_list_radiators(

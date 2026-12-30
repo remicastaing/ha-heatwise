@@ -25,7 +25,9 @@ from homeassistant.loader import async_get_integration
 
 from . import history_download, llm_api, radiators, websocket_api
 from .const import DOMAIN
+from .energy_recorder import EnergyRecorder
 from .history_recorder import HistoryRecorder
+from .order_checker import OrderChecker
 from .radio_quota import QuotaMonitor
 from .regulator import Regulator
 from .rfplayer_client import EmissionEvent, RFPlayerClient
@@ -70,6 +72,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             recorder = hass.data.get(DOMAIN, {}).get("history")
             if recorder is not None:
                 recorder.on_emission(event)
+            # Spec 018 : ordre à vérifier au compteur.
+            checker = hass.data.get(DOMAIN, {}).get("order_checker")
+            if checker is not None:
+                checker.on_emission(event)
 
         client.on_emission = _on_emission
 
@@ -81,6 +87,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Spec 008 : la régulation ne reprend qu'après cet arrêt (FR-011).
     regulator = Regulator(hass, client)
     hass.data[DOMAIN]["regulator"] = regulator
+
+    # Spec 018 : prêt avant le premier ordre de la régulation.
+    order_checker = OrderChecker(hass, regulator)
+    hass.data[DOMAIN]["order_checker"] = order_checker
+    await order_checker.async_start()
+
     await regulator.async_start()
 
     # Spec 010 : l'historique lit la régulation, il démarre après elle ;
@@ -104,6 +116,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN]["radio_quota"] = quota_monitor
     await quota_monitor.async_start()
 
+    # Spec 019 : relevé de la consommation, dans la même base.
+    energy = EnergyRecorder(hass)
+    hass.data[DOMAIN]["energy"] = energy
+    await energy.async_start()
+
     # Spec 012 : outils pour assistants IA, publiés par le serveur MCP de
     # Home Assistant et sélectionnables par Assist ; retirés au
     # déchargement de l'entrée (research R1).
@@ -122,6 +139,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     quota_monitor = domain_data.pop("radio_quota", None) if domain_data else None
     if quota_monitor is not None:
         await quota_monitor.async_stop()
+
+    energy = domain_data.pop("energy", None) if domain_data else None
+    if energy is not None:
+        await energy.async_stop()
+
+    order_checker = domain_data.pop("order_checker", None) if domain_data else None
+    if order_checker is not None:
+        await order_checker.async_stop()
 
     learner = domain_data.pop("thermal_learner", None) if domain_data else None
     if learner is not None:

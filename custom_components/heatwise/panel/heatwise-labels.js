@@ -162,9 +162,46 @@ export function discardedLabel(reason) {
       uncommanded_heat: "chaleur non commandée",
       radio: "ordres radio incertains",
       delayed: "ordre émis en retard",
+      unfollowed: "ordre non suivi",
       outlier: "cycle aberrant",
       latent_unknown: "chauffes antérieures inconnues",
     }[reason] || reason
+  );
+}
+
+// Spec 018 : verdict du compteur sur un ordre (contracts/websocket-api.md).
+const CHECK_RESULTS = {
+  followed: "Suivi",
+  not_followed: "Non suivi",
+  partial: "Suivi en partie",
+  unknown: "Indéterminé",
+};
+const CHECK_REASONS = {
+  no_data: "compteur muet",
+  unstable: "puissance trop variable",
+  mismatch: "variation inexpliquée",
+  overlap: "ordres trop rapprochés",
+  superseded: "ordre inverse entre-temps",
+  not_heating: "radiateur déjà éteint",
+  unconfirmed: "marche précédente non confirmée",
+};
+
+export function orderCheckLabel(last) {
+  const order = last.heating ? "Marche" : "Arrêt";
+  const retry = last.attempt > 1 ? ", second essai" : "";
+  const reason = last.reason ? ` (${CHECK_REASONS[last.reason] || last.reason})` : "";
+  const measured =
+    last.measured === null || last.measured === undefined
+      ? ""
+      : ` — ${last.measured} mesurés pour ${last.expected} W attendus`;
+  const result = CHECK_RESULTS[last.result] || last.result;
+  return `${result}${reason} : ${order.toLowerCase()} ${formatMoment(last.at)}${retry}${measured}`;
+}
+
+export function orderCountsLabel(counts) {
+  return (
+    `Sur 7 jours — suivis : ${counts.followed}, non suivis : ${counts.not_followed}, ` +
+    `en partie : ${counts.partial}, indéterminés : ${counts.unknown}`
   );
 }
 

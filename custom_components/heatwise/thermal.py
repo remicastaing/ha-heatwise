@@ -100,13 +100,16 @@ class CycleInputs:
       antérieur au début de la période ;
     - `radio` : `(instant, trames jetées cumulées)` du dongle (spec 015) ;
     - `emissions` : ordres de changement d'état émis vers les radiateurs
-      de la pièce (spec 017), vide pour l'historique antérieur.
+      de la pièce (spec 017), vide pour l'historique antérieur ;
+    - `unfollowed` : `(instant, chauffe)` des ordres que le compteur dit
+      non suivis, ou suivis en partie (spec 018).
     """
 
     measurements: Sequence[tuple[int, int, float | None]]
     regulation: Sequence[RegulationRow]
     radio: Sequence[tuple[int, int]] = ()
     emissions: Sequence[Emission] = ()
+    unfollowed: Sequence[tuple[int, bool]] = ()
 
 
 @dataclass(frozen=True)
@@ -398,7 +401,7 @@ def extract_cycles(inputs: CycleInputs, now: int) -> list[Cycle]:
         excluded = _exclusion(
             rows, points, inputs.radio, start, cutoff, end,
             cutoff_row, declined_at, temp_start, peak, previous_cutoff,
-            inputs.emissions,
+            inputs.emissions, inputs.unfollowed,
         )
         delay = _start_delay(points, start, restart_at)
         ramp = None
@@ -437,6 +440,7 @@ def _exclusion(
     peak: float | None,
     previous_cutoff: int | None,
     emissions: Sequence[Emission] = (),
+    unfollowed: Sequence[tuple[int, bool]] = (),
 ) -> str | None:
     if any(
         r.status == STATUS_SUSPENDED for r in rows if start - MANUAL_MARGIN <= r.at <= cutoff
@@ -452,6 +456,11 @@ def _exclusion(
         return "radio"
     if _delayed(emissions, start, True) or _delayed(emissions, cutoff, False):
         return "delayed"
+    if any(
+        abs(at - (start if heating else cutoff)) <= EMISSION_MATCH
+        for at, heating in unfollowed
+    ):
+        return "unfollowed"
     if _has_gap(points, start, end):
         return "gap"
     if declined_at is None or peak is None:

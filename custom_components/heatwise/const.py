@@ -55,6 +55,21 @@ REGULATION_TICK = timedelta(seconds=60)
 # d'une quarantaine d'ordres par heure, tous radiateurs confondus
 # (constaté le 2026-11-30, cf. docs/rfplayer-x2d.md).
 REGULATION_RESEND = timedelta(minutes=20)
+# --- Vérification des ordres au compteur (spec 018) ---
+# Observation : verdicts seulement ; renvoi : un ordre non suivi est
+# renvoyé une fois, puis signalé.
+ORDER_CHECK_OBSERVE = "observe"
+ORDER_CHECK_RESEND = "resend"
+ORDER_CHECK_MODES = (ORDER_CHECK_OBSERVE, ORDER_CHECK_RESEND)
+RADIATOR_POWER_MIN = 100
+RADIATOR_POWER_MAX = 5000
+# --- Consommation électrique (spec 019) ---
+ENERGY_RECORD_MINUTES = 5
+# Ordres suivis pris en compte pour la puissance réelle d'une pièce.
+CALIBRATION_PERIOD = timedelta(days=30)
+
+# Période des décomptes affichés par radiateur.
+ORDER_CHECK_PERIOD = timedelta(days=7)
 # Suspension de la régulation d'une pièce après une action manuelle
 # (FR-015, research R6).
 MANUAL_SUSPENSION = timedelta(hours=1)

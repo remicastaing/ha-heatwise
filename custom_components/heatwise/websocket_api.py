@@ -27,8 +27,17 @@ from . import rooms as rooms_module
 from . import schedule as schedule_module
 from . import schedules_store
 from . import sensors as sensors_module
-from .const import DOMAIN, HISTORY_PERIODS, QUOTA_CAPACITY_MS
+from .const import (
+    DOMAIN,
+    HISTORY_PERIODS,
+    ORDER_CHECK_MODES,
+    ORDER_CHECK_PERIOD,
+    QUOTA_CAPACITY_MS,
+)
+from .consumption import PERIODS as CONSUMPTION_PERIODS
+from .energy_recorder import get_energy_recorder
 from .history_recorder import HistoryUnavailableError, get_history_recorder
+from .order_check import summarize
 from .radio_quota import QUOTA_PERIODS, get_quota_monitor
 from .regulation import SensorHealth
 from .regulator import (
@@ -317,7 +326,38 @@ async def handle_test_radiator_heating(hass, connection, msg):
 @websocket_api.async_response
 async def handle_list_radiators(hass, connection, msg):
     radiators = await radiators_module.async_list_radiators(hass, msg["room_id"])
+    # Spec 018 : dernier verdict du compteur et décomptes de chaque radiateur.
+    recorder = get_history_recorder(hass)
+    since = int((dt_util.utcnow() - ORDER_CHECK_PERIOD).timestamp())
+    rows = (
+        [] if recorder is None else await recorder.async_order_checks(msg["room_id"], since)
+    )
+    for radiator in radiators:
+        radiator["check"] = summarize(rows, radiator["radiator_id"])
     connection.send_result(msg["id"], {"radiators": radiators})
+
+
+@websocket_api.websocket_command(
+    {
+        "type": "heatwise/set_radiator_power",
+        "radiator_id": str,
+        vol.Required("power_w"): vol.Any(None, int),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def handle_set_radiator_power(hass, connection, msg):
+    try:
+        radiator = await radiators_module.async_set_radiator_power(
+            hass, msg["radiator_id"], msg["power_w"]
+        )
+    except radiators_module.RadiatorNotFoundError:
+        connection.send_error(msg["id"], "radiator_not_found", "Radiateur introuvable.")
+        return
+    except radiators_module.InvalidRadiatorPowerError as err:
+        connection.send_error(msg["id"], "invalid_power", str(err))
+        return
+    connection.send_result(msg["id"], {"radiator": radiator})
 
 
 @websocket_api.websocket_command(
@@ -860,6 +900,10 @@ async def handle_get_settings(hass, connection, msg):
             "outdoor_sources": sensors_module.list_outdoor_sources(hass),
             # Spec 013 US4 : température extérieure actuelle (barre d'outils).
             "outdoor": _current_outdoor(hass, settings["outdoor_entity_id"]),
+            # Spec 018 : choix du compteur qui vérifie les ordres.
+            "power_sources": sensors_module.list_power_sources(hass),
+            # Spec 019 : index du compteur et appareils mesurés.
+            "energy_sources": sensors_module.list_energy_sources(hass),
         },
     )
 
@@ -883,6 +927,19 @@ def _current_outdoor(hass, entity_id: str | None) -> dict[str, float | None] | N
         vol.Optional("outdoor_entity_id"): str,
         # Spec 016 (US5) : tolérer les sondes silencieuses.
         vol.Optional("tolerate_silent_sensors"): bool,
+        # Spec 018 : `""` retire le compteur.
+        vol.Optional("power_entity_id"): str,
+        vol.Optional("order_check_mode"): vol.In(ORDER_CHECK_MODES),
+        # Spec 019 : listes complètes, validées par `schedules_store`.
+        vol.Optional("energy_entity_ids"): [str],
+        vol.Optional("measured_entity_ids"): [str],
+        vol.Optional("unmanaged_heaters"): [
+            {
+                vol.Required("name"): str,
+                vol.Required("power_w"): int,
+                vol.Required("room_id"): vol.Any(None, str),
+            }
+        ],
     }
 )
 @websocket_api.require_admin
@@ -899,6 +956,11 @@ async def handle_update_settings(hass, connection, msg):
             "history_interval",
             "outdoor_entity_id",
             "tolerate_silent_sensors",
+            "power_entity_id",
+            "order_check_mode",
+            "energy_entity_ids",
+            "measured_entity_ids",
+            "unmanaged_heaters",
         )
         if key in msg
     }
@@ -918,6 +980,12 @@ async def handle_update_settings(hass, connection, msg):
         return
     except schedules_store.InvalidOutdoorSourceError as err:
         connection.send_error(msg["id"], "invalid_outdoor_source", str(err))
+        return
+    except schedules_store.InvalidPowerSourceError as err:
+        connection.send_error(msg["id"], "invalid_power_source", str(err))
+        return
+    except schedules_store.InvalidEnergySettingError as err:
+        connection.send_error(msg["id"], "invalid_energy_setting", str(err))
         return
 
     connection.send_result(msg["id"], {"settings": settings})
@@ -1068,6 +1136,28 @@ _NO_QUOTA = {
 }
 
 
+@websocket_api.websocket_command(
+    {
+        "type": "heatwise/get_consumption",
+        vol.Required("period"): vol.In(CONSUMPTION_PERIODS),
+        vol.Optional("offset", default=0): vol.All(int, vol.Range(min=-600, max=0)),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def handle_get_consumption(hass, connection, msg):
+    """Consommation d'une période et part du chauffage (spec 019)."""
+    energy = get_energy_recorder(hass)
+    try:
+        if energy is None:
+            raise HistoryUnavailableError
+        result = await energy.async_consumption(msg["period"], msg["offset"])
+    except HistoryUnavailableError:
+        connection.send_error(msg["id"], "history_unavailable", "Historique indisponible.")
+        return
+    connection.send_result(msg["id"], result)
+
+
 @websocket_api.websocket_command({"type": "heatwise/get_radio_quota"})
 @websocket_api.require_admin
 @callback
@@ -1144,6 +1234,7 @@ def async_register_commands(hass: HomeAssistant) -> None:
     """Enregistre les commandes websocket du panneau Heatwise."""
     websocket_api.async_register_command(hass, handle_list_rooms)
     websocket_api.async_register_command(hass, handle_send_rfplayer_command)
+    websocket_api.async_register_command(hass, handle_get_consumption)
     websocket_api.async_register_command(hass, handle_get_radio_quota)
     websocket_api.async_register_command(hass, handle_get_radio_quota_history)
     websocket_api.async_register_command(hass, handle_rename_room)
@@ -1155,6 +1246,7 @@ def async_register_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, handle_abandon_radiator_pairing)
     websocket_api.async_register_command(hass, handle_test_radiator_heating)
     websocket_api.async_register_command(hass, handle_list_radiators)
+    websocket_api.async_register_command(hass, handle_set_radiator_power)
     websocket_api.async_register_command(hass, handle_set_radiator_heating)
     websocket_api.async_register_command(hass, handle_set_room_manual_heating)
     websocket_api.async_register_command(hass, handle_get_info)

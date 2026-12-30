@@ -307,6 +307,63 @@ dongle ci-dessus) :
    la pièce est régulée normalement (elle chauffe si la consigne monte).
    Les règles ci-dessus ne s'appliquent qu'à une sonde dont plus aucune
    trame n'arrive.
+14. **Vérification des ordres au compteur** (facultatif) : la radio X2D est à
+   sens unique, un radiateur ne confirme jamais un ordre. Heatwise peut le
+   vérifier à la puissance de toute la maison, donnée par un capteur
+   rafraîchi toutes les quelques secondes (module sur compteur
+   communicant, pince de mesure…) :
+   1. dans les paramètres Heatwise (icône ⚙), choisir le **compteur
+      électrique**. Avec un module ZLinky sur compteur Linky, prendre la
+      puissance **apparente** (VA) : la puissance active affichée par ZHA
+      reste à 0 ;
+   2. dans les paramètres de chaque pièce, indiquer la **puissance** de
+      chaque radiateur (100 à 5000 W). Une pièce dont un radiateur n'a pas
+      la sienne n'est pas vérifiée.
+
+   Environ 1 min 30 après chaque changement d'ordre, Heatwise compare la
+   puissance d'avant et d'après : « suivi », « non suivi », « suivi en
+   partie » (un radiateur sur deux) ou « indéterminé » avec sa raison (deux
+   pièces commandées à moins d'une minute environ, autre appareil mis en
+   route, compteur muet…). Le dernier verdict et le décompte sur 7 jours
+   s'affichent sous chaque radiateur ; tout est conservé dans la table
+   `order_check` de la base d'historique. Un cycle dont un ordre n'a pas été
+   suivi est écarté de l'apprentissage.
+
+   Réglage « Ordre non suivi » :
+   - **Observation** (par défaut) : rien d'autre n'est fait. À garder
+     quelques jours, le temps de voir si les verdicts sont justes ;
+   - **Renvoi** : un ordre non suivi, ou suivi en partie, est renvoyé une
+     seule fois, s'il est toujours d'actualité. S'il échoue encore, une
+     notification de Home Assistant signale la pièce ; elle disparaît au
+     premier ordre suivi. Un verdict indéterminé ne déclenche jamais rien.
+15. **Consommation électrique** (facultatif) : le bouton **Consommation**
+   montre, par jour, semaine ou mois, la consommation de la maison et la
+   part du chauffage. Dans ses réglages (icône ⚙ de cet écran) :
+   1. donner le rôle **Index du compteur** à l'énergie totale de la maison
+      (avec un module ZLinky, chaque tranche tarifaire utilisée) ;
+   2. donner le rôle **Appareil mesuré** à ce qui compte sa propre énergie :
+      borne de recharge, prise connectée (son énergie totale, pas celle de
+      la session) ;
+   3. déclarer les **radiateurs non pilotés** par Heatwise : nom, puissance
+      et, si elle a une sonde, pièce.
+
+   Comment chaque part est obtenue :
+   - **total** et **appareils mesurés** : index relevés toutes les 5 minutes,
+     à partir du moment où ils sont choisis. Le passé n'est pas récupéré ;
+   - **chauffage** : durée de marche des ordres émis × puissance des
+     radiateurs (point 14), corrigée par les verdicts du compteur. À partir
+     de trois ordres suivis en 30 jours, la puissance mesurée au compteur
+     remplace la puissance indiquée ;
+   - **estimé** : marches des radiateurs non pilotés, reconnues à un saut de
+     leur puissance qu'aucun ordre n'explique. Il faut avoir choisi le
+     compteur électrique (point 14). C'est une estimation : un appareil de
+     même puissance (chauffe-eau…) peut être compté à tort, surtout sans
+     sonde, et une marche de moins de 5 minutes est ignorée ;
+   - **reste** : ce qui n'est attribué à rien.
+
+   Ce suivi n'agit jamais sur les radiateurs. Les relevés sont gardés sans
+   limite de durée dans la base d'historique (tables `energy_index` et
+   `power_step`).
 
 ## Assistant IA (MCP)
 

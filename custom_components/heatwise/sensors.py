@@ -13,6 +13,7 @@ renvoient rien, c'est `websocket_api.py` qui assemble la pièce.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import math
 from typing import Any
 
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
@@ -309,6 +310,147 @@ def is_outdoor_source(state: State | None) -> bool:
         state.domain == "sensor"
         and state.attributes.get("device_class") == OUTDOOR_DEVICE_CLASS
     )
+
+
+# --- Puissance du compteur (spec 018) ---
+
+# Classe du capteur → genre proposé. La puissance apparente passe d'abord :
+# un Linky ne donne pas la puissance active, ZHA l'expose à 0.
+_POWER_KINDS = {"apparent_power": "apparent", "power": "active"}
+_POWER_FACTORS = {"kW": 1000.0, "kVA": 1000.0, "MW": 1e6, "mW": 1e-3, "mVA": 1e-3}
+
+
+def is_power_source(state: State | None) -> bool:
+    return (
+        state is not None
+        and state.domain == "sensor"
+        and state.attributes.get("device_class") in _POWER_KINDS
+    )
+
+
+def power_value(state: State | None) -> float | None:
+    """Puissance en W ou VA ; `None` si elle n'est pas lisible."""
+    if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+        return None
+    try:
+        value = float(state.state)
+    except ValueError:
+        return None
+    if not math.isfinite(value):
+        return None
+    return value * _POWER_FACTORS.get(state.attributes.get("unit_of_measurement"), 1.0)
+
+
+@callback
+def list_power_sources(hass: HomeAssistant) -> list[dict[str, Any]]:
+    """Capteurs de puissance proposables, puissance apparente d'abord."""
+    sources = []
+    for state in hass.states.async_all("sensor"):
+        if not is_power_source(state):
+            continue
+        value = power_value(state)
+        sources.append(
+            {
+                "entity_id": state.entity_id,
+                "name": state.name,
+                "kind": _POWER_KINDS[state.attributes["device_class"]],
+                "power": None if value is None else round(value),
+            }
+        )
+    return sorted(
+        sources, key=lambda s: (s["kind"] == "active", s["name"].casefold(), s["entity_id"])
+    )
+
+
+# --- Énergie (spec 019) ---
+
+_ENERGY_FACTORS = {"Wh": 1.0, "kWh": 1000.0, "MWh": 1e6}
+
+
+def is_energy_source(state: State | None) -> bool:
+    return (
+        state is not None
+        and state.domain == "sensor"
+        and state.attributes.get("device_class") == "energy"
+    )
+
+
+def energy_value(state: State | None) -> float | None:
+    """Énergie cumulée en Wh ; `None` si elle n'est pas lisible."""
+    if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+        return None
+    factor = _ENERGY_FACTORS.get(state.attributes.get("unit_of_measurement", "kWh"))
+    try:
+        value = float(state.state)
+    except ValueError:
+        return None
+    return value * factor if factor is not None and math.isfinite(value) else None
+
+
+@callback
+def list_energy_sources(hass: HomeAssistant) -> list[dict[str, Any]]:
+    sources = []
+    for state in hass.states.async_all("sensor"):
+        if is_energy_source(state):
+            value = energy_value(state)
+            sources.append(
+                {
+                    "entity_id": state.entity_id,
+                    "name": state.name,
+                    "kwh": None if value is None else round(value / 1000, 3),
+                }
+            )
+    return sorted(sources, key=lambda s: (s["name"].casefold(), s["entity_id"]))
+
+
+@callback
+def device_name(hass: HomeAssistant, entity_id: str) -> str:
+    """Nom de l'appareil d'un capteur, sinon le sien."""
+    entry = er.async_get(hass).async_get(entity_id)
+    if entry is not None and entry.device_id is not None:
+        device = dr.async_get(hass).async_get(entry.device_id)
+        if device is not None and (device.name_by_user or device.name):
+            return device.name_by_user or device.name
+    state = hass.states.get(entity_id)
+    return state.name if state is not None else entity_id
+
+
+@callback
+def linked_power_entity(hass: HomeAssistant, entity_id: str) -> str | None:
+    """Capteur de puissance du même appareil qu'un capteur d'énergie."""
+    registry = er.async_get(hass)
+    entry = registry.async_get(entity_id)
+    if entry is None or entry.device_id is None:
+        return None
+    return next(
+        (
+            other.entity_id
+            for other in sorted(
+                er.async_entries_for_device(registry, entry.device_id),
+                key=lambda e: e.entity_id,
+            )
+            if other.domain == "sensor"
+            and (other.device_class or other.original_device_class) == "power"
+        ),
+        None,
+    )
+
+
+@callback
+def measured_power_entities(hass: HomeAssistant, settings: dict[str, Any]) -> list[str]:
+    """Puissances à retirer de celle de la maison (research R6)."""
+    found = [linked_power_entity(hass, e) for e in settings["measured_entity_ids"]]
+    return [e for e in dict.fromkeys(found) if e and e != settings["power_entity_id"]]
+
+
+@callback
+def net_power(hass: HomeAssistant, meter: State | None, devices: list[str]) -> float | None:
+    """Puissance de la maison sans les appareils qui publient la leur ; un
+    appareil illisible compte pour 0."""
+    value = power_value(meter)
+    if value is None:
+        return None
+    return value - sum(power_value(hass.states.get(e)) or 0.0 for e in devices)
 
 
 def _outdoor_value(state: State) -> tuple[Any, str | None]:

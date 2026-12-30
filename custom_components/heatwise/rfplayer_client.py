@@ -76,7 +76,7 @@ class EmissionEvent:
 
     transmitter_id: int
     heating: bool
-    nature: str  # "order" | "resend" | "repeat" | "manual"
+    nature: str  # "order" | "resend" | "repeat" | "manual" | "retry"
     requested_at: float
     at: float | None  # None = ordre abandonné sans avoir été émis
 
@@ -435,7 +435,8 @@ class RFPlayerClient:
         le délai estimé avant émission (0 si l'ordre est parti).
 
         `nature` (spec 017) : « order » (changement d'état), « resend »
-        (renvoi périodique), « repeat » (répétition d'arrêt) ou « manual »."""
+        (renvoi périodique), « repeat » (répétition d'arrêt), « manual » ou
+        « retry » (ordre non suivi d'après le compteur, spec 018)."""
         return await self.async_send_to(
             transmitter_id,
             x2d_protocol.encode_heat_order(transmitter_id, heating=heating),

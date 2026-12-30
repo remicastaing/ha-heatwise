@@ -13,6 +13,7 @@ import asyncio
 from typing import Any, Awaitable, Callable
 
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers.storage import Store
 
 from . import schedule as schedule_module
@@ -23,6 +24,10 @@ from .const import (
     HISTORY_INTERVAL_DEFAULT,
     HISTORY_INTERVAL_MAX,
     HISTORY_INTERVAL_MIN,
+    ORDER_CHECK_MODES,
+    ORDER_CHECK_OBSERVE,
+    RADIATOR_POWER_MAX,
+    RADIATOR_POWER_MIN,
     REGULATION_MODE_CLASSIC,
     REGULATION_MODES,
 )
@@ -46,6 +51,14 @@ def _default_settings() -> dict[str, Any]:
         "outdoor_entity_id": None,
         # Spec 016 (US5) : sonde muette tolérée à température stable.
         "tolerate_silent_sensors": True,
+        # Spec 018 : compteur qui vérifie les ordres, et réaction.
+        "power_entity_id": None,
+        "order_check_mode": ORDER_CHECK_OBSERVE,
+        # Spec 019 : index du compteur, appareils mesurés, radiateurs que
+        # Heatwise ne pilote pas.
+        "energy_entity_ids": [],
+        "measured_entity_ids": [],
+        "unmanaged_heaters": [],
     }
 
 
@@ -73,6 +86,57 @@ class InvalidSettingError(ValueError):
 class InvalidOutdoorSourceError(ValueError):
     """Source extérieure inexistante ou d'un type non accepté (spec 013,
     research R4)."""
+
+
+class InvalidPowerSourceError(ValueError):
+    """Capteur de puissance inexistant ou d'un autre type (spec 018)."""
+
+
+class InvalidEnergySettingError(ValueError):
+    """Réglage du suivi de consommation invalide (spec 019)."""
+
+
+def _clean_heaters(hass: HomeAssistant, heaters: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    areas = ar.async_get(hass)
+    cleaned: list[dict[str, Any]] = []
+    names: set[str] = set()
+    for heater in heaters:
+        name, power, room_id = heater["name"].strip(), heater["power_w"], heater.get("room_id")
+        if not name or name.casefold() in names:
+            raise InvalidEnergySettingError("Chaque radiateur doit avoir un nom distinct.")
+        if (
+            not isinstance(power, int)
+            or isinstance(power, bool)
+            or not RADIATOR_POWER_MIN <= power <= RADIATOR_POWER_MAX
+        ):
+            raise InvalidEnergySettingError(
+                "La puissance doit être un nombre entier entre "
+                f"{RADIATOR_POWER_MIN} et {RADIATOR_POWER_MAX} W."
+            )
+        if room_id is not None and areas.async_get_area(room_id) is None:
+            raise InvalidEnergySettingError("Pièce introuvable.")
+        names.add(name.casefold())
+        cleaned.append({"name": name, "power_w": power, "room_id": room_id})
+    return cleaned
+
+
+def _check_energy_sources(
+    hass: HomeAssistant, current: dict[str, Any], changes: dict[str, Any]
+) -> None:
+    """Capteurs d'énergie, chacun dans un seul rôle. Un capteur déjà choisi
+    reste accepté même s'il a disparu."""
+    keys = ("energy_entity_ids", "measured_entity_ids")
+    chosen = {key: current[key] if changes.get(key) is None else changes[key] for key in keys}
+    known = {entity_id for key in keys for entity_id in current[key]}
+    for entity_id in (e for key in keys for e in chosen[key]):
+        if entity_id not in known and not sensors_module.is_energy_source(
+            hass.states.get(entity_id)
+        ):
+            raise InvalidEnergySettingError("Choisissez des capteurs d'énergie existants.")
+    if set(chosen[keys[0]]) & set(chosen[keys[1]]):
+        raise InvalidEnergySettingError(
+            "Un capteur ne peut pas être à la fois un index du compteur et un appareil."
+        )
 
 
 def validate_outdoor_source(hass: HomeAssistant, entity_id: Any) -> None:
@@ -211,21 +275,35 @@ async def async_update_settings(hass: HomeAssistant, **changes: Any) -> dict[str
         changes["tolerate_silent_sensors"], bool
     ):
         raise InvalidSettingError("tolerate_silent_sensors doit valoir vrai ou faux.")
-    # Spec 013 : `""` efface la source (stockée `None`), contrairement aux
-    # autres champs où `None` signifie « non modifié ».
-    clear_outdoor = changes.get("outdoor_entity_id") == ""
-    if clear_outdoor:
-        del changes["outdoor_entity_id"]
-    elif changes.get("outdoor_entity_id") is not None:
+    if (
+        changes.get("order_check_mode") is not None
+        and changes["order_check_mode"] not in ORDER_CHECK_MODES
+    ):
+        raise InvalidSettingError("Mode de vérification des ordres inconnu.")
+    # Specs 013 et 018 : `""` efface la source (stockée `None`),
+    # contrairement aux autres champs où `None` signifie « non modifié ».
+    cleared = [
+        key for key in ("outdoor_entity_id", "power_entity_id") if changes.get(key) == ""
+    ]
+    for key in cleared:
+        del changes[key]
+    if changes.get("outdoor_entity_id") is not None:
         validate_outdoor_source(hass, changes["outdoor_entity_id"])
+    if changes.get("power_entity_id") is not None and not sensors_module.is_power_source(
+        hass.states.get(changes["power_entity_id"])
+    ):
+        raise InvalidPowerSourceError("Choisissez un capteur de puissance existant.")
+    if changes.get("unmanaged_heaters") is not None:
+        changes["unmanaged_heaters"] = _clean_heaters(hass, changes["unmanaged_heaters"])
 
     async with _lock(hass):
         data = await _async_load(hass)
+        _check_energy_sources(hass, data["settings"], changes)
         for key, value in changes.items():
             if value is not None:
                 data["settings"][key] = value
-        if clear_outdoor:
-            data["settings"]["outdoor_entity_id"] = None
+        for key in cleared:
+            data["settings"][key] = None
         await _store(hass).async_save(data)
         settings = dict(data["settings"])
 

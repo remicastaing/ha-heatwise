@@ -3,6 +3,7 @@ import "./heatwise-schedule.js";
 import "./heatwise-history.js";
 import "./heatwise-house-history.js";
 import "./heatwise-radio-quota.js";
+import "./heatwise-consumption.js";
 import {
   REGULATION_MODES,
   discardedLabel,
@@ -10,6 +11,8 @@ import {
   formatMoment,
   learningReasonLabel,
   modeLabel,
+  orderCheckLabel,
+  orderCountsLabel,
   regulationLabel,
   temporaryTargetLabel,
 } from "./heatwise-labels.js";
@@ -170,6 +173,7 @@ class HeatwisePanel extends LitElement {
     _scheduleRoom: { state: true },
     _historyRoom: { state: true },
     _houseHistory: { state: true },
+    _consumption: { state: true },
     _outdoor: { state: true },
     _radioQuota: { state: true },
     _radioQuotaView: { state: true },
@@ -1152,6 +1156,39 @@ class HeatwisePanel extends LitElement {
       color: var(--hw-text);
     }
 
+    /* Spec 018 : puissance nominale et verdict du compteur. */
+    .dialog label.radiator-power {
+      margin: 0 0 0 auto;
+      font-weight: 400;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 13px;
+      color: var(--hw-text-secondary);
+    }
+
+    .dialog .radiator-power input {
+      width: 76px;
+      margin: 0;
+      padding: 6px 8px;
+      box-sizing: border-box;
+      text-align: right;
+    }
+
+    #hw-order-check-mode {
+      margin-bottom: 14px;
+    }
+
+    .order-check {
+      margin: 0 0 6px;
+      font-size: 13px;
+    }
+
+    .order-check.not_followed,
+    .order-check.partial {
+      color: var(--error-color, #b3261e);
+    }
+
     .radiator-toggle {
       width: 32px;
       height: 32px;
@@ -1376,6 +1413,8 @@ class HeatwisePanel extends LitElement {
     this._historyRoom = null;
     // Spec 013 (US4) : historique de toute la maison, température extérieure.
     this._houseHistory = false;
+    // Spec 019 : écran de la consommation électrique.
+    this._consumption = false;
     this._outdoor = null;
     // Spec 015 : quota d'émission radio du dongle.
     this._radioQuota = null;
@@ -1387,8 +1426,11 @@ class HeatwisePanel extends LitElement {
       history_interval: 10,
       outdoor_entity_id: null,
       tolerate_silent_sensors: true,
+      power_entity_id: null,
+      order_check_mode: "observe",
     };
     this._outdoorSources = [];
+    this._powerSources = [];
     this._minuteTimer = null;
     this._unsubEvents = [];
     this._info = null;
@@ -1467,6 +1509,16 @@ class HeatwisePanel extends LitElement {
     this._houseHistory = true;
   }
 
+  _openConsumption() {
+    this._consumption = true;
+  }
+
+  // Les réglages du suivi se font dans cet écran : relus au retour.
+  _closeConsumption() {
+    this._consumption = false;
+    this._loadGeneralSettings();
+  }
+
   _closeHouseHistory() {
     this._houseHistory = false;
   }
@@ -1521,6 +1573,7 @@ class HeatwisePanel extends LitElement {
       });
       this._generalSettings = response.settings;
       this._outdoorSources = response.outdoor_sources || [];
+      this._powerSources = response.power_sources || [];
       this._outdoor = response.outdoor || null;
     } catch (err) {
       // Repli silencieux sur les valeurs par défaut déjà affichées.
@@ -1534,6 +1587,8 @@ class HeatwisePanel extends LitElement {
       historyInterval: String(this._generalSettings.history_interval ?? 10),
       outdoorEntityId: this._generalSettings.outdoor_entity_id || "",
       tolerateSilent: this._generalSettings.tolerate_silent_sensors !== false,
+      powerEntityId: this._generalSettings.power_entity_id || "",
+      orderCheckMode: this._generalSettings.order_check_mode || "observe",
       error: null,
     };
   }
@@ -1615,6 +1670,13 @@ class HeatwisePanel extends LitElement {
         history_interval: interval,
         outdoor_entity_id: this._generalSettingsDialog.outdoorEntityId,
         tolerate_silent_sensors: this._generalSettingsDialog.tolerateSilent,
+        // Un compteur introuvable reste choisi sans être renvoyé : il
+        // serait refusé et bloquerait les autres réglages.
+        ...(this._generalSettingsDialog.powerEntityId ===
+        (this._generalSettings.power_entity_id || "")
+          ? {}
+          : { power_entity_id: this._generalSettingsDialog.powerEntityId }),
+        order_check_mode: this._generalSettingsDialog.orderCheckMode,
       });
       this._generalSettings = response.settings;
       this._generalSettingsDialog = null;
@@ -1623,7 +1685,10 @@ class HeatwisePanel extends LitElement {
       this._generalSettingsDialog = {
         ...this._generalSettingsDialog,
         error:
-          err && (err.code === "invalid_history_interval" || err.code === "invalid_outdoor_source")
+          err &&
+          ["invalid_history_interval", "invalid_outdoor_source", "invalid_power_source"].includes(
+            err.code
+          )
             ? err.message
             : "Température invalide : entre 7 et 25 °C, par pas de 0,5.",
       };
@@ -2327,7 +2392,7 @@ class HeatwisePanel extends LitElement {
         heating: !radiator.heating,
       });
       const radiators = this._settingsDialog.radiators.map((r) =>
-        r.radiator_id === radiator.radiator_id ? response.radiator : r
+        r.radiator_id === radiator.radiator_id ? { ...response.radiator, check: r.check } : r
       );
       this._settingsDialog = { ...this._settingsDialog, radiators, error: null };
     } catch (err) {
@@ -2336,6 +2401,34 @@ class HeatwisePanel extends LitElement {
         ...this._settingsDialog,
         error: this._pairingErrorMessage(err),
       };
+    }
+  }
+
+  // Spec 018 (FR-002) : puissance nominale, vide = non renseignée.
+  async _saveRadiatorPower(radiator, event) {
+    const input = event.target;
+    const text = input.value.trim();
+    try {
+      const response = await this.hass.connection.sendMessagePromise({
+        type: "heatwise/set_radiator_power",
+        radiator_id: radiator.radiator_id,
+        power_w: text === "" ? null : Number(text),
+      });
+      if (!this._settingsDialog) {
+        return;
+      }
+      const radiators = this._settingsDialog.radiators.map((r) =>
+        r.radiator_id === radiator.radiator_id ? { ...r, power_w: response.radiator.power_w } : r
+      );
+      this._settingsDialog = { ...this._settingsDialog, radiators, error: null };
+    } catch (err) {
+      input.value = radiator.power_w ?? "";
+      if (this._settingsDialog) {
+        this._settingsDialog = {
+          ...this._settingsDialog,
+          error: "Puissance non enregistrée : nombre entier de 100 à 5000 W attendu.",
+        };
+      }
     }
   }
 
@@ -2772,6 +2865,15 @@ class HeatwisePanel extends LitElement {
         ></heatwise-radio-quota>
       `;
     }
+    if (this._consumption) {
+      return html`
+        <heatwise-consumption
+          .hass=${this.hass}
+          .rooms=${this._rooms}
+          @close=${this._closeConsumption}
+        ></heatwise-consumption>
+      `;
+    }
     if (this._houseHistory) {
       return html`
         <heatwise-house-history
@@ -2858,6 +2960,15 @@ class HeatwisePanel extends LitElement {
             >
               <ha-icon icon="mdi:chart-line"></ha-icon>
               <span class="label">Historique</span>
+            </button>
+            <button
+              class="toolbar-button"
+              aria-label="Consommation électrique"
+              title="Consommation électrique"
+              @click=${this._openConsumption}
+            >
+              <ha-icon icon="mdi:lightning-bolt"></ha-icon>
+              <span class="label">Consommation</span>
             </button>
             <button
               class="toolbar-button ${this._generalSettings.vacation_mode ? "active" : ""}"
@@ -3013,8 +3124,17 @@ class HeatwisePanel extends LitElement {
   }
 
   _renderGeneralSettingsDialog() {
-    const { defaultTemperature, historyInterval, outdoorEntityId, tolerateSilent, error } =
-      this._generalSettingsDialog;
+    const {
+      defaultTemperature,
+      historyInterval,
+      outdoorEntityId,
+      tolerateSilent,
+      powerEntityId,
+      orderCheckMode,
+      error,
+    } = this._generalSettingsDialog;
+    const meters = this._powerSources;
+    const meterMissing = powerEntityId && !meters.some((s) => s.entity_id === powerEntityId);
     const sources = this._outdoorSources;
     const missing = outdoorEntityId && !sources.some((s) => s.entity_id === outdoorEntityId);
     const sourceLabel = (source) => {
@@ -3104,6 +3224,60 @@ class HeatwisePanel extends LitElement {
               sécurité. Elle ne déclenche jamais de chauffe ; pendant une chauffe, un silence
               reste un arrêt de sécurité.
             </p>
+            <label for="hw-power-source">Compteur électrique</label>
+            <select
+              id="hw-power-source"
+              class="outdoor-source"
+              @change=${(event) => {
+                this._generalSettingsDialog = {
+                  ...this._generalSettingsDialog,
+                  powerEntityId: event.target.value,
+                  error: null,
+                };
+              }}
+            >
+              <option value="" ?selected=${!powerEntityId}>Aucun</option>
+              ${meterMissing
+                ? html`<option value=${powerEntityId} selected>
+                    ${powerEntityId} (introuvable)
+                  </option>`
+                : ""}
+              ${meters.map(
+                (source) => html`<option
+                  value=${source.entity_id}
+                  ?selected=${source.entity_id === powerEntityId}
+                >
+                  ${source.name}${source.power === null
+                    ? ""
+                    : ` — ${source.power} ${source.kind === "apparent" ? "VA" : "W"}`}
+                </option>`
+              )}
+            </select>
+            <p class="hint">
+              Puissance de toute la maison, pour vérifier que les radiateurs suivent les ordres.
+              Avec un Linky, choisir la puissance apparente (VA). Indiquer aussi la puissance de
+              chaque radiateur dans les paramètres de sa pièce.
+            </p>
+            ${powerEntityId
+              ? html`<label for="hw-order-check-mode">Ordre non suivi</label>
+                  <select
+                    id="hw-order-check-mode"
+                    class="outdoor-source"
+                    @change=${(event) => {
+                      this._generalSettingsDialog = {
+                        ...this._generalSettingsDialog,
+                        orderCheckMode: event.target.value,
+                      };
+                    }}
+                  >
+                    <option value="observe" ?selected=${orderCheckMode === "observe"}>
+                      Observation : noter seulement
+                    </option>
+                    <option value="resend" ?selected=${orderCheckMode === "resend"}>
+                      Renvoi : renvoyer une fois, puis alerter
+                    </option>
+                  </select>`
+              : ""}
             <button class="button-secondary" @click=${this._downloadHistoryDatabase}>
               Télécharger la base d'historique
             </button>
@@ -3178,7 +3352,8 @@ class HeatwisePanel extends LitElement {
             : radiators.length
               ? html`<div class="radiator-list">
                   ${radiators.map((radiator) => this._renderRadiatorRow(radiator))}
-                </div>`
+                </div>
+                ${this._renderOrderCheckHint(radiators)}`
               : html`<p class="hint">Aucun radiateur pour cette pièce.</p>`}
 
           <div class="room-deletion-footer">
@@ -3975,8 +4150,39 @@ class HeatwisePanel extends LitElement {
           <ha-icon icon=${radiator.heating ? "mdi:radiator" : "mdi:radiator-off"}></ha-icon>
         </button>
         <span class="radiator-name">${radiator.name}</span>
+        <label class="radiator-power">
+          <input
+            type="number"
+            min="100"
+            max="5000"
+            step="1"
+            placeholder="—"
+            aria-label="Puissance de ${radiator.name} en watts"
+            .value=${String(radiator.power_w ?? "")}
+            @change=${(event) => this._saveRadiatorPower(radiator, event)}
+          />
+          W
+        </label>
       </div>
+      ${radiator.check
+        ? html`<p class="hint order-check ${radiator.check.last.result}">
+            ${orderCheckLabel(radiator.check.last)}<br />
+            ${orderCountsLabel(radiator.check.counts)}
+          </p>`
+        : ""}
     `;
+  }
+
+  // Spec 018 (FR-003) : ce qui manque pour vérifier les ordres de la pièce.
+  _renderOrderCheckHint(radiators) {
+    let text = "";
+    if (!this._generalSettings.power_entity_id) {
+      text =
+        "Ordres non vérifiés : choisissez le compteur électrique dans les paramètres Heatwise.";
+    } else if (radiators.some((r) => r.power_w === null || r.power_w === undefined)) {
+      text = "Ordres non vérifiés : indiquez la puissance de chaque radiateur de la pièce.";
+    }
+    return text ? html`<p class="hint order-check">${text}</p>` : "";
   }
 
   _renderRadiatorDeletionDialog() {
